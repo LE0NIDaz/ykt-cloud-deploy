@@ -188,6 +188,7 @@ async function activeLessons(account) {
     const result = await lessonsOn(host, account);
     result.host = host;
     if (!result.error) {
+      if (host !== account.domain) account.discovered = true;
       account.domain = host; // 记住这次成功的站点，后续直接用
       return result;
     }
@@ -264,6 +265,11 @@ async function pollAll(env) {
   }
 
   if (failures.length) await record(env, failures.slice(0, 3).join('；'));
+  // 探测到正确站点后回写，避免每次轮询都重新试一遍
+  if (accounts.some((a) => a.discovered)) {
+    await writeAccounts(env, accounts);
+    for (const a of accounts) delete a.discovered;
+  }
   return { signedCount, failures };
 }
 
