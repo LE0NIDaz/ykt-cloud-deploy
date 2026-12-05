@@ -16,6 +16,9 @@ const UA =
 
 const DEFAULT_DOMAIN = 'www.yuketang.cn';
 
+// 没有显式域名时依次尝试（长江雨课堂是 changjiang）
+const CANDIDATE_DOMAINS = ['www.yuketang.cn', 'changjiang.yuketang.cn'];
+
 // ---------------------------------------------------------------- 加密
 
 function b64encode(bytes) {
@@ -79,14 +82,15 @@ function json(data, status = 200) {
   });
 }
 
-function headers(cookie, auth) {
+function headers(cookie, domain, auth) {
+  const host = domain || DEFAULT_DOMAIN;
   const h = {
     'User-Agent': UA,
     Cookie: cookie,
     'Content-Type': 'application/json',
     Accept: 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
-    Referer: `https://${DEFAULT_DOMAIN}/`,
+    Referer: `https://${host}/`,
   };
   if (auth) h.Authorization = `Bearer ${auth}`;
   return h;
@@ -114,7 +118,12 @@ async function readAccounts(env) {
       cookie = plain;
     }
     if (!cookie) continue;
-    accounts.push({ name: item.name, cookie, enc: item.enc || null });
+    accounts.push({
+      name: item.name,
+      cookie,
+      domain: item.domain || DEFAULT_DOMAIN,
+      enc: item.enc || null,
+    });
   }
   return accounts;
 }
@@ -124,10 +133,11 @@ async function writeAccounts(env, accounts) {
   const stored = [];
   for (const acc of accounts) {
     if (!acc.cookie) continue;
+    const domain = acc.domain || DEFAULT_DOMAIN;
     if (key) {
-      stored.push({ name: acc.name, enc: await seal(key, acc.cookie) });
+      stored.push({ name: acc.name, domain, enc: await seal(key, acc.cookie) });
     } else {
-      stored.push({ name: acc.name, cookie: acc.cookie });
+      stored.push({ name: acc.name, domain, cookie: acc.cookie });
     }
   }
   await env.YKT_KV.put('accounts', JSON.stringify(stored));
@@ -147,9 +157,9 @@ async function record(env, detail) {
 
 // ---------------------------------------------------------------- 雨课堂
 
-async function activeLessons(account) {
-  const res = await fetch(`https://${DEFAULT_DOMAIN}/api/v3/classroom/on-lesson-upcoming-exam`, {
-    headers: headers(account.cookie),
+async function lessonsOn(host, account) {
+  const res = await fetch(`https://${host}/api/v3/classroom/on-lesson-upcoming-exam`, {
+    headers: headers(account.cookie, host),
   });
   if (!res.ok) return { lessons: [], error: `HTTP ${res.status}` };
   let data;
@@ -164,10 +174,32 @@ async function activeLessons(account) {
   return { lessons: (data.data && data.data.onLessonClassrooms) || [], error: null };
 }
 
+async function activeLessons(account) {
+  if (account.domain) {
+    const result = await lessonsOn(account.domain, account);
+    result.host = account.domain;
+    return result;
+  }
+  // 没带域名：依次试候选站点，记住能用的那个
+  let last = { lessons: [], error: '没有可用域名' };
+  for (const host of CANDIDATE_DOMAINS) {
+    const result = await lessonsOn(host, account);
+    if (!result.error) {
+      account.domain = host;
+      result.host = host;
+      return result;
+    }
+    last = result;
+  }
+  last.host = CANDIDATE_DOMAINS[0];
+  return last;
+}
+
 async function doCheckin(account, lessonId) {
-  const res = await fetch(`https://${DEFAULT_DOMAIN}/api/v3/lesson/checkin`, {
+  const host = account.domain || CANDIDATE_DOMAINS[0];
+  const res = await fetch(`https://${host}/api/v3/lesson/checkin`, {
     method: 'POST',
-    headers: headers(account.cookie),
+    headers: headers(account.cookie, host),
     body: JSON.stringify({ source: 21, lessonId, joinIfNotIn: true }),
   });
   let data = {};
@@ -251,7 +283,7 @@ export default {
         ok: true,
         running: true,
         encrypted: !!(env.DATA_KEY || '').trim(),
-        accounts: accounts.map((a) => a.name),
+        accounts: accounts.map((a) => `${a.name}@${a.domain || DEFAULT_DOMAIN}`),
         events,
       });
     }
@@ -268,7 +300,9 @@ export default {
         items.push({
           name: `${account.name} 课程接口`,
           ok: !error,
-          detail: error || `正常，正在上课 ${lessons.length} 门`,
+          detail:
+            (error ? `${error} ` : `正常，正在上课 ${lessons.length} 门 `) +
+            `@${account.domain || '未识别'}`,
           ms: Date.now() - t0,
         });
         if (!error && lessons.length) {
@@ -300,7 +334,12 @@ export default {
       const byName = new Map(existing.map((a) => [a.name, a]));
       for (const item of incoming) {
         const name = item.name || 'account';
-        byName.set(name, { name, cookie: item.cookie, enc: null });
+        byName.set(name, {
+          name,
+          cookie: item.cookie,
+          domain: (item.domain || DEFAULT_DOMAIN).replace(/^https?:\/\//, '').replace(/\/.*$/, ''),
+          enc: null,
+        });
       }
       await writeAccounts(env, Array.from(byName.values()));
       await record(env, `已更新账号：${incoming.map((a) => a.name || 'account').join(', ')}`);
