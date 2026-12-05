@@ -288,6 +288,7 @@ export default {
       return json({
         ok: true,
         running: true,
+        build: 'v3-domain-fallback',
         encrypted: !!(env.DATA_KEY || '').trim(),
         accounts: accounts.map((a) => `${a.name}@${a.domain || DEFAULT_DOMAIN}`),
         events,
