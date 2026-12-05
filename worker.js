@@ -175,23 +175,29 @@ async function lessonsOn(host, account) {
 }
 
 async function activeLessons(account) {
-  if (account.domain) {
-    const result = await lessonsOn(account.domain, account);
-    result.host = account.domain;
-    return result;
-  }
-  // 没带域名：依次试候选站点，记住能用的那个
-  let last = { lessons: [], error: '没有可用域名' };
+  // 先试账号自己的域名，失败再把所有候选站点试一遍。
+  // 存在 KV 里的域名可能来自旧版本（默认写成了 www），所以不能只信它。
+  const hosts = [];
+  if (account.domain) hosts.push(account.domain);
   for (const host of CANDIDATE_DOMAINS) {
+    if (!hosts.includes(host)) hosts.push(host);
+  }
+
+  let last = { lessons: [], error: '没有可用域名' };
+  for (const host of hosts) {
     const result = await lessonsOn(host, account);
+    result.host = host;
     if (!result.error) {
-      account.domain = host;
-      result.host = host;
+      account.domain = host; // 记住这次成功的站点，后续直接用
+      return result;
+    }
+    // 只有"登录态/域名不对"才继续换站点；其它错误（如 50030）说明站点是对的
+    const code = (result.error.match(/code=(\d+)/) || [])[1];
+    if (code && code !== '50000' && code !== '401') {
       return result;
     }
     last = result;
   }
-  last.host = CANDIDATE_DOMAINS[0];
   return last;
 }
 
