@@ -2,7 +2,7 @@
 
 免费、常驻、不用开电脑。部署一次，之后每分钟自动检查有没有课，有就签到。
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/LE0NIDaz/ykt-cloud)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/LE0NIDaz/ykt-cloud-deploy)
 
 ## 一键部署
 
