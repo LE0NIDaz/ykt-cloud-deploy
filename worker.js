@@ -143,6 +143,24 @@ async function writeAccounts(env, accounts) {
   await env.YKT_KV.put('accounts', JSON.stringify(stored));
 }
 
+async function readSettings(env) {
+  const raw = await env.YKT_KV.get('settings');
+  let value = {};
+  try {
+    value = raw ? JSON.parse(raw) : {};
+  } catch {
+    value = {};
+  }
+  return {
+    enabled: value.enabled !== false,
+    accounts: value.accounts && typeof value.accounts === 'object' ? value.accounts : {},
+  };
+}
+
+async function writeSettings(env, settings) {
+  await env.YKT_KV.put('settings', JSON.stringify(settings));
+}
+
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
@@ -236,11 +254,15 @@ async function saveSigned(env, name, set) {
 }
 
 async function pollAll(env) {
+  const settings = await readSettings(env);
+  if (!settings.enabled) return { signedCount: 0, failures: [], paused: true };
+
   const accounts = await readAccounts(env);
   let signedCount = 0;
   const failures = [];
 
   for (const account of accounts) {
+    if (settings.accounts[account.name] === false) continue;
     const { lessons, error } = await activeLessons(account);
     if (error) {
       failures.push(`${account.name}: ${error}`);
@@ -291,12 +313,18 @@ export default {
       } catch {
         events = [];
       }
+      const settings = await readSettings(env);
       return json({
         ok: true,
-        running: true,
-        build: 'v3-domain-fallback',
+        running: settings.enabled,
+        enabled: settings.enabled,
+        build: 'v4-settings',
         encrypted: !!(env.DATA_KEY || '').trim(),
-        accounts: accounts.map((a) => `${a.name}@${a.domain || DEFAULT_DOMAIN}`),
+        accounts: accounts.map((a) => ({
+          name: a.name,
+          domain: a.domain || DEFAULT_DOMAIN,
+          enabled: settings.accounts[a.name] !== false,
+        })),
         events,
       });
     }
@@ -357,6 +385,46 @@ export default {
       await writeAccounts(env, Array.from(byName.values()));
       await record(env, `已更新账号：${incoming.map((a) => a.name || 'account').join(', ')}`);
       return json({ ok: true, count: byName.size });
+    }
+
+    if (url.pathname === '/api/settings' && request.method === 'POST') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ ok: false, error: '请求不是 JSON' }, 400);
+      }
+      const settings = await readSettings(env);
+      if (typeof body.enabled === 'boolean') settings.enabled = body.enabled;
+      if (body.account && body.account.name) {
+        settings.accounts[body.account.name] = body.account.enabled !== false;
+      }
+      await writeSettings(env, settings);
+      await record(
+        env,
+        `设置已更新：总开关=${settings.enabled ? '开' : '关'}` +
+          (body.account ? `，${body.account.name}=${body.account.enabled ? '开' : '关'}` : ''),
+      );
+      return json({ ok: true, enabled: settings.enabled, accounts: settings.accounts });
+    }
+
+    if (url.pathname === '/api/events/clear' && request.method === 'POST') {
+      await env.YKT_KV.put('events', '[]');
+      return json({ ok: true });
+    }
+
+    if (url.pathname === '/api/remove' && request.method === 'POST') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ ok: false, error: '请求不是 JSON' }, 400);
+      }
+      const name = body.name || '';
+      const accounts = (await readAccounts(env)).filter((a) => a.name !== name);
+      await writeAccounts(env, accounts);
+      await record(env, `已删除账号：${name}`);
+      return json({ ok: true, count: accounts.length });
     }
 
     if (url.pathname === '/api/run') {
