@@ -1,13 +1,13 @@
 /**
  * 雨课堂云端签到 - Cloudflare Worker 版
  *
- * 部署后：
- *   - Cron 每分钟检查一次有没有课，有就自动签到
- *   - App 里填这个 Worker 的地址 + 口令，就能上传凭据、看状态
+ * 两把钥匙（都在 Cloudflare 后台设置成 Secret）：
+ *   YKT_TOKEN  访问口令：App 连服务用
+ *   DATA_KEY   64 位十六进制：AES-256-GCM 加密存储的 cookie
  *
- * 环境变量与绑定（在 Cloudflare 控制台设置）：
- *   TOKEN  访问口令（必填，随便设置一串）
- *   YKT_KV KV 命名空间绑定（必填，用来存账号和签到记录）
+ * 这样即使 KV 内容或后台账号泄露，没有 DATA_KEY 也解不出 cookie。
+ *
+ * 另有 KV 绑定：YKT_KV
  */
 
 const UA =
@@ -15,6 +15,62 @@ const UA =
   '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 RainClassroom/6.6.0';
 
 const DEFAULT_DOMAIN = 'www.yuketang.cn';
+
+// ---------------------------------------------------------------- 加密
+
+function b64encode(bytes) {
+  let binary = '';
+  for (const b of new Uint8Array(bytes)) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
+function b64decode(text) {
+  const binary = atob(text);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function hexToBytes(hex) {
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) return null;
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+async function dataKey(env) {
+  const raw = (env.DATA_KEY || '').trim();
+  if (!raw) return null;
+  const bytes = hexToBytes(raw);
+  if (!bytes) throw new Error('DATA_KEY 必须是 64 位十六进制字符');
+  return crypto.subtle.importKey('raw', bytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function seal(key, plain) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(plain),
+  );
+  return { iv: b64encode(iv), ct: b64encode(cipher) };
+}
+
+async function unseal(key, box) {
+  if (!box || !box.iv || !box.ct) return null;
+  try {
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: b64decode(box.iv) },
+      key,
+      b64decode(box.ct),
+    );
+    return new TextDecoder().decode(plain);
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- 存取
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -36,19 +92,45 @@ function headers(cookie, auth) {
   return h;
 }
 
+/** 读出账号并把 cookie 解密；返回 [{name, cookie, enc}]。 */
 async function readAccounts(env) {
   const raw = await env.YKT_KV.get('accounts');
   if (!raw) return [];
+  let stored;
   try {
-    const list = JSON.parse(raw);
-    return Array.isArray(list) ? list : [];
+    stored = JSON.parse(raw);
   } catch {
     return [];
   }
+  if (!Array.isArray(stored)) return [];
+  const key = await dataKey(env);
+  const accounts = [];
+  for (const item of stored) {
+    if (!item || !item.name) continue;
+    let cookie = item.cookie || '';
+    if (item.enc) {
+      const plain = key ? await unseal(key, item.enc) : null;
+      if (!plain) continue; // 没有密钥或解密失败：跳过，避免用坏数据签到
+      cookie = plain;
+    }
+    if (!cookie) continue;
+    accounts.push({ name: item.name, cookie, enc: item.enc || null });
+  }
+  return accounts;
 }
 
 async function writeAccounts(env, accounts) {
-  await env.YKT_KV.put('accounts', JSON.stringify(accounts));
+  const key = await dataKey(env);
+  const stored = [];
+  for (const acc of accounts) {
+    if (!acc.cookie) continue;
+    if (key) {
+      stored.push({ name: acc.name, enc: await seal(key, acc.cookie) });
+    } else {
+      stored.push({ name: acc.name, cookie: acc.cookie });
+    }
+  }
+  await env.YKT_KV.put('accounts', JSON.stringify(stored));
 }
 
 async function record(env, detail) {
@@ -62,6 +144,8 @@ async function record(env, detail) {
   events.unshift({ time: new Date().toISOString(), detail });
   await env.YKT_KV.put('events', JSON.stringify(events.slice(0, 20)));
 }
+
+// ---------------------------------------------------------------- 雨课堂
 
 async function activeLessons(account) {
   const res = await fetch(`https://${DEFAULT_DOMAIN}/api/v3/classroom/on-lesson-upcoming-exam`, {
@@ -109,11 +193,9 @@ async function signedSet(env, name) {
 }
 
 async function saveSigned(env, name, set) {
-  const arr = Array.from(set).slice(-50);
-  await env.YKT_KV.put(`signed:${name}`, JSON.stringify(arr));
+  await env.YKT_KV.put(`signed:${name}`, JSON.stringify(Array.from(set).slice(-50)));
 }
 
-/** 轮询所有账号并签到；返回本次签到数量。 */
 async function pollAll(env) {
   const accounts = await readAccounts(env);
   let signedCount = 0;
@@ -143,17 +225,17 @@ async function pollAll(env) {
     await saveSigned(env, account.name, signed);
   }
 
-  if (failures.length) {
-    await record(env, failures.slice(0, 3).join('；'));
-  }
+  if (failures.length) await record(env, failures.slice(0, 3).join('；'));
   return { signedCount, failures };
 }
+
+// ---------------------------------------------------------------- 路由
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const token = request.headers.get('X-Token') || '';
-    if (!env.TOKEN || token !== env.TOKEN) {
+    if (!env.YKT_TOKEN || token !== env.YKT_TOKEN) {
       return json({ ok: false, error: '口令错误' }, 401);
     }
 
@@ -168,6 +250,7 @@ export default {
       return json({
         ok: true,
         running: true,
+        encrypted: !!(env.DATA_KEY || '').trim(),
         accounts: accounts.map((a) => a.name),
         events,
       });
@@ -175,33 +258,32 @@ export default {
 
     if (url.pathname === '/api/health') {
       const accounts = await readAccounts(env);
+      const items = [];
       if (!accounts.length) {
-        return json({ ok: false, items: [{ name: '账号', ok: false, detail: '还没有上传账号' }] });
-      }
-      const account = accounts[0];
-      const start = Date.now();
-      const { lessons, error } = await activeLessons(account);
-      const ms = Date.now() - start;
-      const items = [
-        {
+        items.push({ name: '账号', ok: false, detail: '还没有上传账号' });
+      } else {
+        const account = accounts[0];
+        const t0 = Date.now();
+        const { lessons, error } = await activeLessons(account);
+        items.push({
           name: `${account.name} 课程接口`,
           ok: !error,
           detail: error || `正常，正在上课 ${lessons.length} 门`,
-          ms,
-        },
-      ];
-      if (!error && lessons.length) {
-        const lessonId = String(lessons[0].lessonId || lessons[0].id || '');
-        const t0 = Date.now();
-        const result = await doCheckin(account, lessonId);
-        items.push({
-          name: `签到演练：${lessons[0].courseName || lessonId}`,
-          ok: result.ok,
-          detail: result.detail,
           ms: Date.now() - t0,
         });
+        if (!error && lessons.length) {
+          const lessonId = String(lessons[0].lessonId || lessons[0].id || '');
+          const t1 = Date.now();
+          const result = await doCheckin(account, lessonId);
+          items.push({
+            name: `签到演练：${lessons[0].courseName || lessonId}`,
+            ok: result.ok,
+            detail: result.detail,
+            ms: Date.now() - t1,
+          });
+        }
       }
-      return json({ ok: items.every((i) => i.ok), items });
+      return json({ ok: items.every((i) => i.ok), items, encrypted: !!(env.DATA_KEY || '').trim() });
     }
 
     if (url.pathname === '/api/register' && request.method === 'POST') {
@@ -217,15 +299,14 @@ export default {
       const existing = await readAccounts(env);
       const byName = new Map(existing.map((a) => [a.name, a]));
       for (const item of incoming) {
-        byName.set(item.name || 'account', { name: item.name || 'account', cookie: item.cookie });
+        const name = item.name || 'account';
+        byName.set(name, { name, cookie: item.cookie, enc: null });
       }
-      const merged = Array.from(byName.values());
-      await writeAccounts(env, merged);
+      await writeAccounts(env, Array.from(byName.values()));
       await record(env, `已更新账号：${incoming.map((a) => a.name || 'account').join(', ')}`);
-      return json({ ok: true, count: merged.length });
+      return json({ ok: true, count: byName.size });
     }
 
-    // 手动触发一次轮询，方便测试
     if (url.pathname === '/api/run') {
       const result = await pollAll(env);
       return json({ ok: result.failures.length === 0, ...result });
