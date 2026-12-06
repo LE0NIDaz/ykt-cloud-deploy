@@ -164,6 +164,7 @@ async function readSettings(env) {
       tzOffset: Number.isFinite(Number(window.tzOffset)) ? Number(window.tzOffset) : 8,
     },
     accounts: value.accounts && typeof value.accounts === 'object' ? value.accounts : {},
+    tasks: Array.isArray(value.tasks) ? value.tasks.filter((x) => x && x.time) : [],
   };
 }
 
@@ -188,6 +189,31 @@ function inWindow(settings) {
   if (start < end) return minutes >= start && minutes < end;
   // 跨午夜，例如 22:00 - 02:00
   return minutes >= start || minutes < end;
+}
+
+function taskMatches(task, nowUtcMs, tzOffset = 8) {
+  const now = new Date(nowUtcMs + tzOffset * 3600 * 1000);
+  const weekday = now.getUTCDay() === 0 ? 7 : now.getUTCDay(); // 1=周一 … 7=周日
+  const weekdays = Array.isArray(task.weekdays) && task.weekdays.length ? task.weekdays : [1, 2, 3, 4, 5, 6, 7];
+  if (!weekdays.map(Number).includes(weekday)) return null;
+
+  const minutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const start = minutesOfDay(task.time);
+  const lead = Math.max(0, Number(task.leadMinutes ?? 5));
+  const lag = Math.max(0, Number(task.lagMinutes ?? 5));
+  if (minutes < start - lead || minutes > start + lag) return null;
+  return task;
+}
+
+/** 当前命中的任务；没配时间表时返回 null（表示全天都签）。 */
+function activeTask(settings, nowMs) {
+  if (!settings.tasks || !settings.tasks.length) return null;
+  for (const task of settings.tasks) {
+    if (task.enabled === false) continue;
+    const hit = taskMatches(task, nowMs, settings.window?.tzOffset ?? 8);
+    if (hit) return hit;
+  }
+  return { __none: true }; // 有时间表但当前没命中
 }
 
 async function record(env, detail) {
@@ -292,6 +318,14 @@ async function pollAll(env) {
   const failures = [];
   const nowMs = Date.now();
 
+  const task = activeTask(settings, nowMs);
+  if (task && task.__none) {
+    return { signedCount: 0, failures: [], outsideSchedule: true };
+  }
+  const wantedCourseIds = task && Array.isArray(task.courseIds) && task.courseIds.length
+    ? new Set(task.courseIds.map(String))
+    : null;
+
   for (const account of accounts) {
     if (settings.accounts[account.name] === false) continue;
     const { lessons, error } = await activeLessons(account);
@@ -305,6 +339,10 @@ async function pollAll(env) {
     for (const lesson of lessons) {
       const lessonId = String(lesson.lessonId || lesson.id || '');
       if (!lessonId || signed.has(lessonId)) continue;
+      if (wantedCourseIds) {
+        const courseId = String(lesson.courseId || lesson.classroomId || '');
+        if (!wantedCourseIds.has(courseId)) continue;
+      }
 
       // 延时：先记下"第一次发现"的时间，等够 delaySeconds 再签
       if (settings.delaySeconds > 0) {
@@ -368,7 +406,8 @@ export default {
         ok: true,
         running: settings.enabled,
         enabled: settings.enabled,
-        build: 'v5-delay-window',
+        build: 'v6-schedule',
+        tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
         window: settings.window,
         encrypted: !!(env.DATA_KEY || '').trim(),
@@ -450,6 +489,21 @@ export default {
       if (typeof body.enabled === 'boolean') settings.enabled = body.enabled;
       if (body.delaySeconds !== undefined) {
         settings.delaySeconds = Math.max(0, Math.min(3600, Number(body.delaySeconds) || 0));
+      }
+      if (Array.isArray(body.tasks)) {
+        settings.tasks = body.tasks
+          .filter((x) => x && x.time)
+          .slice(0, 60)
+          .map((x) => ({
+            id: String(x.id || `${x.time}-${Math.random().toString(36).slice(2, 8)}`),
+            time: x.time,
+            weekdays: (Array.isArray(x.weekdays) ? x.weekdays : []).map(Number).filter((d) => d >= 1 && d <= 7),
+            courseIds: (Array.isArray(x.courseIds) ? x.courseIds : []).map(String),
+            courseNames: (Array.isArray(x.courseNames) ? x.courseNames : []).map(String),
+            leadMinutes: Math.max(0, Math.min(120, Number(x.leadMinutes ?? 5))),
+            lagMinutes: Math.max(0, Math.min(120, Number(x.lagMinutes ?? 5))),
+            enabled: x.enabled !== false,
+          }));
       }
       if (body.window && typeof body.window === 'object') {
         settings.window = {
