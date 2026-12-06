@@ -151,14 +151,43 @@ async function readSettings(env) {
   } catch {
     value = {};
   }
+  const window = value.window && typeof value.window === 'object' ? value.window : {};
   return {
     enabled: value.enabled !== false,
+    // 发现开课后等待多久再签（秒）；0 表示下一次轮询就签
+    delaySeconds: Math.max(0, Math.min(3600, Number(value.delaySeconds) || 0)),
+    // 只在某个时段内签到（按 UTC+8 计算）
+    window: {
+      enabled: window.enabled === true,
+      start: /^\d{2}:\d{2}$/.test(window.start || '') ? window.start : '08:00',
+      end: /^\d{2}:\d{2}$/.test(window.end || '') ? window.end : '22:00',
+      tzOffset: Number.isFinite(Number(window.tzOffset)) ? Number(window.tzOffset) : 8,
+    },
     accounts: value.accounts && typeof value.accounts === 'object' ? value.accounts : {},
   };
 }
 
 async function writeSettings(env, settings) {
   await env.YKT_KV.put('settings', JSON.stringify(settings));
+}
+
+function minutesOfDay(value) {
+  const [h, m] = value.split(':').map(Number);
+  return (h % 24) * 60 + (m % 60);
+}
+
+/** 当前是否在允许签到的时段内。 */
+function inWindow(settings) {
+  const w = settings.window;
+  if (!w || !w.enabled) return true;
+  const now = new Date(Date.now() + (w.tzOffset || 8) * 3600 * 1000);
+  const minutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  const start = minutesOfDay(w.start);
+  const end = minutesOfDay(w.end);
+  if (start === end) return true;
+  if (start < end) return minutes >= start && minutes < end;
+  // 跨午夜，例如 22:00 - 02:00
+  return minutes >= start || minutes < end;
 }
 
 async function record(env, detail) {
@@ -256,10 +285,12 @@ async function saveSigned(env, name, set) {
 async function pollAll(env) {
   const settings = await readSettings(env);
   if (!settings.enabled) return { signedCount: 0, failures: [], paused: true };
+  if (!inWindow(settings)) return { signedCount: 0, failures: [], outsideWindow: true };
 
   const accounts = await readAccounts(env);
   let signedCount = 0;
   const failures = [];
+  const nowMs = Date.now();
 
   for (const account of accounts) {
     if (settings.accounts[account.name] === false) continue;
@@ -274,7 +305,26 @@ async function pollAll(env) {
     for (const lesson of lessons) {
       const lessonId = String(lesson.lessonId || lesson.id || '');
       if (!lessonId || signed.has(lessonId)) continue;
+
+      // 延时：先记下"第一次发现"的时间，等够 delaySeconds 再签
+      if (settings.delaySeconds > 0) {
+        const pendingKey = `pending:${account.name}:${lessonId}`;
+        const firstSeen = Number(await env.YKT_KV.get(pendingKey)) || 0;
+        if (!firstSeen) {
+          await env.YKT_KV.put(pendingKey, String(nowMs), { expirationTtl: 7200 });
+          await record(
+            env,
+            `${account.name} 发现课堂 ${lesson.courseName || lessonId}，${settings.delaySeconds} 秒后签到`,
+          );
+          continue;
+        }
+        if (nowMs - firstSeen < settings.delaySeconds * 1000) continue;
+      }
+
       const result = await doCheckin(account, lessonId);
+      if (settings.delaySeconds > 0) {
+        await env.YKT_KV.delete(`pending:${account.name}:${lessonId}`);
+      }
       if (result.ok) {
         signed.add(lessonId);
         signedCount += 1;
@@ -318,7 +368,9 @@ export default {
         ok: true,
         running: settings.enabled,
         enabled: settings.enabled,
-        build: 'v4-settings',
+        build: 'v5-delay-window',
+        delaySeconds: settings.delaySeconds,
+        window: settings.window,
         encrypted: !!(env.DATA_KEY || '').trim(),
         accounts: accounts.map((a) => ({
           name: a.name,
@@ -396,6 +448,17 @@ export default {
       }
       const settings = await readSettings(env);
       if (typeof body.enabled === 'boolean') settings.enabled = body.enabled;
+      if (body.delaySeconds !== undefined) {
+        settings.delaySeconds = Math.max(0, Math.min(3600, Number(body.delaySeconds) || 0));
+      }
+      if (body.window && typeof body.window === 'object') {
+        settings.window = {
+          enabled: body.window.enabled === true,
+          start: /^\d{2}:\d{2}$/.test(body.window.start || '') ? body.window.start : settings.window.start,
+          end: /^\d{2}:\d{2}$/.test(body.window.end || '') ? body.window.end : settings.window.end,
+          tzOffset: settings.window.tzOffset || 8,
+        };
+      }
       if (body.account && body.account.name) {
         settings.accounts[body.account.name] = body.account.enabled !== false;
       }
@@ -403,6 +466,8 @@ export default {
       await record(
         env,
         `设置已更新：总开关=${settings.enabled ? '开' : '关'}` +
+          `，延时=${settings.delaySeconds}秒` +
+          `，时段=${settings.window.enabled ? `${settings.window.start}-${settings.window.end}` : '全天'}` +
           (body.account ? `，${body.account.name}=${body.account.enabled ? '开' : '关'}` : ''),
       );
       return json({ ok: true, enabled: settings.enabled, accounts: settings.accounts });
