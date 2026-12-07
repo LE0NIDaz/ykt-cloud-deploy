@@ -291,6 +291,8 @@ async function doCheckin(account, lessonId) {
   const token = (data.data && data.data.lessonToken) || '';
   return {
     ok: res.ok && !!token,
+    code: data.code,
+    message: data.msg || '',
     detail: res.ok ? (token ? '拿到 lessonToken' : `code=${data.code} ${data.msg || ''}`) : `HTTP ${res.status}`,
   };
 }
@@ -302,6 +304,21 @@ async function signedSet(env, name) {
   } catch {
     return new Set();
   }
+}
+
+async function skippedSet(env, name) {
+  const raw = await env.YKT_KV.get(`skipped:${name}`);
+  try {
+    return new Set(raw ? JSON.parse(raw) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+async function saveSkipped(env, name, set) {
+  await env.YKT_KV.put(`skipped:${name}`, JSON.stringify(Array.from(set).slice(-50)), {
+    expirationTtl: 21600, // 6 小时后自动清空，避免课堂重开时被永久跳过
+  });
 }
 
 async function saveSigned(env, name, set) {
@@ -336,6 +353,7 @@ async function pollAll(env) {
     if (!lessons.length) continue;
 
     const signed = await signedSet(env, account.name);
+    const skipped = await skippedSet(env, account.name);
     for (const lesson of lessons) {
       const lessonId = String(lesson.lessonId || lesson.id || '');
       if (!lessonId || signed.has(lessonId)) continue;
@@ -359,9 +377,21 @@ async function pollAll(env) {
         if (nowMs - firstSeen < settings.delaySeconds * 1000) continue;
       }
 
+      if (skipped.has(lessonId)) continue;
+
       const result = await doCheckin(account, lessonId);
       if (settings.delaySeconds > 0) {
         await env.YKT_KV.delete(`pending:${account.name}:${lessonId}`);
+      }
+      if (result.code === 50070) {
+        // 动态二维码签到：服务端拿不到码，重试没有意义
+        skipped.add(lessonId);
+        await saveSkipped(env, account.name, skipped);
+        await record(
+          env,
+          `${account.name} ${lesson.courseName || lessonId} 需要扫码签到，服务器无法自动完成`,
+        );
+        continue;
       }
       if (result.ok) {
         signed.add(lessonId);
@@ -429,6 +459,21 @@ export default {
         const account = accounts[0];
         const t0 = Date.now();
         const { lessons, error } = await activeLessons(account);
+        // 顺带把"需要扫码"的课堂标出来
+        for (const lesson of lessons) {
+          const lid = String(lesson.lessonId || lesson.id || '');
+          if (!lid) continue;
+          const probe = await doCheckin(account, lid);
+          if (probe.code === 50070) {
+            items.push({
+              name: `${lesson.courseName || lid} 签到方式`,
+              ok: false,
+              detail: '需要扫码签到，服务器无法自动完成（请用 App 手动扫）',
+            });
+          }
+          break;
+        }
+
         items.push({
           name: `${account.name} 课程接口`,
           ok: !error,
