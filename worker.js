@@ -304,6 +304,11 @@ async function doCheckin(account, lessonId) {
     data = {};
   }
   const token = (data.data && data.data.lessonToken) || '';
+  const body = JSON.stringify(data).slice(0, 300);
+  console.log(
+    `[checkin] lesson=${lessonId} status=${res.status} code=${data.code} msg=${data.msg || ''} ` +
+      `headers_sent=${JSON.stringify({ xtbz: 'ykt', client: 'app' })} body=${body}`,
+  );
   return {
     ok: res.ok && !!token,
     code: data.code,
@@ -394,6 +399,7 @@ async function pollAll(env) {
 
       if (skipped.has(lessonId)) continue;
 
+      console.log(`[poll] account=${account.name} lesson=${lessonId} host=${account.domain || '?'} 尝试签到`);
       const result = await doCheckin(account, lessonId);
       if (settings.delaySeconds > 0) {
         await env.YKT_KV.delete(`pending:${account.name}:${lessonId}`);
