@@ -10,6 +10,8 @@
  * 另有 KV 绑定：YKT_KV
  */
 
+// 注意：正在上课的列表用 on-lesson（和 App 一致）。
+// on-lesson-upcoming-exam 是预告/考试场景，拿它的 id 去 checkin 会被判 50070。
 const UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 6) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 RainClassroom/6.6.0';
@@ -246,7 +248,7 @@ async function record(env, detail) {
 // ---------------------------------------------------------------- 雨课堂
 
 async function lessonsOn(host, account) {
-  const res = await fetch(`https://${host}/api/v3/classroom/on-lesson-upcoming-exam`, {
+  const res = await fetch(`https://${host}/api/v3/classroom/on-lesson`, {
     headers: headers(account.cookie, host),
   });
   if (!res.ok) return { lessons: [], error: `HTTP ${res.status}` };
@@ -259,7 +261,16 @@ async function lessonsOn(host, account) {
   if (data.code !== 0 && data.code != null) {
     return { lessons: [], error: `code=${data.code} ${data.msg || ''}`.trim() };
   }
-  return { lessons: (data.data && data.data.onLessonClassrooms) || [], error: null };
+  const raw = (data.data && data.data.onLessonClassrooms) || [];
+  const lessons = raw
+    .filter((x) => x && (x.lessonId || x.lessonid))
+    .map((x) => ({
+      lessonId: String(x.lessonId || x.lessonid || ''),
+      courseId: String(x.courseId || x.course_id || ''),
+      courseName: x.courseName || x.course_name || '',
+      classroomId: String(x.classroomId || ''),
+    }));
+  return { lessons, error: null };
 }
 
 async function activeLessons(account) {
