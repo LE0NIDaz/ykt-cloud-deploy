@@ -165,6 +165,8 @@ async function readSettings(env) {
     },
     accounts: value.accounts && typeof value.accounts === 'object' ? value.accounts : {},
     tasks: Array.isArray(value.tasks) ? value.tasks.filter((x) => x && x.time) : [],
+    // 发现课堂的第一次不等待，直接签；避免老师开课后很快发起扫码签到
+    immediateFirst: value.immediateFirst !== false,
   };
 }
 
@@ -362,11 +364,12 @@ async function pollAll(env) {
         if (!wantedCourseIds.has(courseId)) continue;
       }
 
-      // 延时：先记下"第一次发现"的时间，等够 delaySeconds 再签
+      // 延时：先记下"第一次发现"的时间，等够 delaySeconds 再签。
+      // 但 immediateFirst 打开时，第一次发现就立刻签（老师开课后很快会发起扫码签到）。
       if (settings.delaySeconds > 0) {
         const pendingKey = `pending:${account.name}:${lessonId}`;
         const firstSeen = Number(await env.YKT_KV.get(pendingKey)) || 0;
-        if (!firstSeen) {
+        if (!firstSeen && !settings.immediateFirst) {
           await env.YKT_KV.put(pendingKey, String(nowMs), { expirationTtl: 7200 });
           await record(
             env,
@@ -374,7 +377,7 @@ async function pollAll(env) {
           );
           continue;
         }
-        if (nowMs - firstSeen < settings.delaySeconds * 1000) continue;
+        if (firstSeen && nowMs - firstSeen < settings.delaySeconds * 1000) continue;
       }
 
       if (skipped.has(lessonId)) continue;
@@ -439,6 +442,7 @@ export default {
         build: 'v6-schedule',
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
+        immediateFirst: settings.immediateFirst,
         window: settings.window,
         encrypted: !!(env.DATA_KEY || '').trim(),
         accounts: accounts.map((a) => ({
@@ -532,6 +536,7 @@ export default {
       }
       const settings = await readSettings(env);
       if (typeof body.enabled === 'boolean') settings.enabled = body.enabled;
+      if (typeof body.immediateFirst === 'boolean') settings.immediateFirst = body.immediateFirst;
       if (body.delaySeconds !== undefined) {
         settings.delaySeconds = Math.max(0, Math.min(3600, Number(body.delaySeconds) || 0));
       }
