@@ -241,6 +241,13 @@ async function record(env, detail) {
   } catch {
     events = [];
   }
+  // 同一条消息 30 分钟内只记一次：cookie 过期时每分钟都会失败，
+  // 不限流的话一天能写爆 KV 免费额度（1000 次写/天）。
+  const top = events[0];
+  if (top && top.detail === detail) {
+    const age = Date.now() - Date.parse(top.time || 0);
+    if (Number.isFinite(age) && age < 30 * 60 * 1000) return;
+  }
   events.unshift({ time: new Date().toISOString(), detail });
   await env.YKT_KV.put('events', JSON.stringify(events.slice(0, 20)));
 }
@@ -385,6 +392,8 @@ async function pollAll(env) {
 
     const signed = await signedSet(env, account.name);
     const skipped = await skippedSet(env, account.name);
+    const signedBefore = signed.size;
+    const skippedBefore = skipped.size;
     for (const lesson of lessons) {
       const lessonId = String(lesson.lessonId || lesson.id || '');
       if (!lessonId || signed.has(lessonId)) continue;
@@ -418,7 +427,6 @@ async function pollAll(env) {
       if (result.code === 50070) {
         // 动态二维码签到：服务端拿不到码，重试没有意义
         skipped.add(lessonId);
-        await saveSkipped(env, account.name, skipped);
         await record(
           env,
           `${account.name} ${lesson.courseName || lessonId} 需要扫码签到，服务器无法自动完成`,
@@ -433,7 +441,9 @@ async function pollAll(env) {
         failures.push(`${account.name} 签到失败: ${result.detail}`);
       }
     }
-    await saveSigned(env, account.name, signed);
+    // KV 免费额度每天只有 1000 次写：没变化就不写
+    if (signed.size !== signedBefore) await saveSigned(env, account.name, signed);
+    if (skipped.size !== skippedBefore) await saveSkipped(env, account.name, skipped);
   }
 
   if (failures.length) await record(env, failures.slice(0, 3).join('；'));
