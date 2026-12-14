@@ -168,8 +168,15 @@ async function readSettings(env) {
     value = {};
   }
   const window = value.window && typeof value.window === 'object' ? value.window : {};
+  // 三种模式：auto=定时自动检测签到；qr=只接受上传二维码（不做轮询）；off=全停
+  const mode = ['auto', 'qr', 'off'].includes(value.mode)
+    ? value.mode
+    : value.enabled === false
+      ? 'off'
+      : 'auto';
   return {
-    enabled: value.enabled !== false,
+    mode,
+    enabled: mode !== 'off',
     // 发现开课后等待多久再签（秒）；0 表示下一次轮询就签
     delaySeconds: Math.max(0, Math.min(3600, Number(value.delaySeconds) || 0)),
     // 只在某个时段内签到（按 UTC+8 计算）
@@ -446,7 +453,7 @@ async function saveSigned(env, name, set) {
 
 async function pollAll(env) {
   const settings = await readSettings(env);
-  if (!settings.enabled) return { signedCount: 0, failures: [], paused: true };
+  if (settings.mode !== 'auto') return { signedCount: 0, failures: [], paused: true };
   if (!inWindow(settings)) return { signedCount: 0, failures: [], outsideWindow: true };
 
   const accounts = await readAccounts(env);
@@ -559,6 +566,7 @@ export default {
         ok: true,
         running: settings.enabled,
         enabled: settings.enabled,
+        mode: settings.mode,
         build: 'v6-schedule',
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
@@ -654,7 +662,15 @@ export default {
         return json({ ok: false, error: '请求不是 JSON' }, 400);
       }
       const settings = await readSettings(env);
-      if (typeof body.enabled === 'boolean') settings.enabled = body.enabled;
+      if (typeof body.mode === 'string' && ['auto', 'qr', 'off'].includes(body.mode)) {
+        settings.mode = body.mode;
+        settings.enabled = body.mode !== 'off';
+      }
+      if (typeof body.enabled === 'boolean') {
+        settings.enabled = body.enabled;
+        if (!body.enabled) settings.mode = 'off';
+        else if (settings.mode === 'off') settings.mode = 'auto';
+      }
       if (body.delaySeconds !== undefined) {
         settings.delaySeconds = Math.max(0, Math.min(3600, Number(body.delaySeconds) || 0));
       }
@@ -687,7 +703,7 @@ export default {
       await writeSettings(env, settings);
       await record(
         env,
-        `设置已更新：总开关=${settings.enabled ? '开' : '关'}` +
+        `设置已更新：模式=${{ auto: '自动检测', qr: '扫码同步', off: '已关闭' }[settings.mode]}` +
           `，延时=${settings.delaySeconds}秒` +
           `，时段=${settings.window.enabled ? `${settings.window.start}-${settings.window.end}` : '全天'}` +
           (body.account ? `，${body.account.name}=${body.account.enabled ? '开' : '关'}` : ''),
