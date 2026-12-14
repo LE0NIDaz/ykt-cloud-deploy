@@ -233,6 +233,82 @@ function activeTask(settings, nowMs) {
   return { __none: true }; // 有时间表但当前没命中
 }
 
+async function scanLessonByQr(account, qrContent) {
+  const res = await fetch(`https://${account.domain}/api/v3/app/scan`, {
+    method: 'POST',
+    headers: headers(account.cookie, account.domain, account.bearer),
+    body: JSON.stringify({ scan_url: qrContent, url: qrContent }),
+  });
+  const data = await res.json().catch(() => ({}));
+  const value = String(
+    (data.data && (data.data.value || data.data.lessonId || data.data.lesson_id)) || '',
+  );
+  return { ok: Boolean(value), lessonId: value, code: data.code, msg: data.msg || '' };
+}
+
+async function verifyQrTicket(account, qrContent) {
+  const res = await fetch(`https://${account.domain}/api/v3/app/qr-code/verify`, {
+    method: 'POST',
+    headers: { ...headers(account.cookie, account.domain, account.bearer), 'X-App-Flow': 'v3' },
+    body: JSON.stringify({ qrContent, qrTime: Date.now() }),
+  });
+  const data = await res.json().catch(() => ({}));
+  const d = data.data || {};
+  const bean = d.ScanBean || d.scanBean || d.scan || {};
+  const ticket = String(d.ticket || bean.ticket || '');
+  return { ok: Boolean(ticket), ticket, code: data.code, msg: data.msg || '' };
+}
+
+/// 一人现场扫码 → 原文上传 → 所有账号用各自会话换 ticket 并签到。
+async function signAllWithQr(env, qrContent) {
+  const settings = await readSettings(env);
+  const accounts = await readAccounts(env);
+  const results = [];
+
+  for (const account of accounts) {
+    if (settings.accounts[account.name] === false) {
+      results.push({ name: account.name, ok: false, detail: '已关闭该账号' });
+      continue;
+    }
+    try {
+      const scanned = await scanLessonByQr(account, qrContent);
+      if (!scanned.ok) {
+        results.push({
+          name: account.name,
+          ok: false,
+          detail: `解析二维码失败：code=${scanned.code} ${scanned.msg}`,
+        });
+        continue;
+      }
+      const verified = await verifyQrTicket(account, qrContent);
+      if (!verified.ok) {
+        results.push({
+          name: account.name,
+          ok: false,
+          detail: `换票失败：code=${verified.code} ${verified.msg}`,
+        });
+        continue;
+      }
+      const result = await doCheckin(
+        { ...account, bearer: account.bearer },
+        scanned.lessonId,
+        verified.ticket,
+      );
+      results.push({
+        name: account.name,
+        ok: result.ok,
+        detail: result.ok ? `已签到 课堂 ${scanned.lessonId}` : result.detail,
+      });
+    } catch (e) {
+      results.push({ name: account.name, ok: false, detail: String(e) });
+    }
+  }
+
+  const summary = results.map((r) => `${r.name}: ${r.ok ? '成功' : r.detail}`).join('；');
+  await record(env, `二维码签到：${summary}`.slice(0, 180));
+  return results;
+}
+
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
@@ -308,12 +384,17 @@ async function activeLessons(account) {
   return last;
 }
 
-async function doCheckin(account, lessonId) {
+async function doCheckin(account, lessonId, ticket) {
   const host = account.domain || CANDIDATE_DOMAINS[0];
   const res = await fetch(`https://${host}/api/v3/lesson/checkin`, {
     method: 'POST',
     headers: headers(account.cookie, host),
-    body: JSON.stringify({ source: 21, lessonId, joinIfNotIn: true }),
+    body: JSON.stringify({
+      source: 21,
+      lessonId,
+      joinIfNotIn: true,
+      ...(ticket ? { ticket } : {}),
+    }),
   });
   let data = {};
   try {
@@ -631,6 +712,19 @@ export default {
       await writeAccounts(env, accounts);
       await record(env, `已删除账号：${name}`);
       return json({ ok: true, count: accounts.length });
+    }
+
+    if (url.pathname === '/api/qr' && request.method === 'POST') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ ok: false, error: '请求不是 JSON' }, 400);
+      }
+      const qrContent = String(body.qrContent || '').trim();
+      if (!qrContent) return json({ ok: false, error: '缺少 qrContent' }, 400);
+      const results = await signAllWithQr(env, qrContent);
+      return json({ ok: results.some((r) => r.ok), results });
     }
 
     if (url.pathname === '/api/run') {
