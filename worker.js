@@ -278,7 +278,15 @@ async function signAllWithQr(env, qrContent) {
       continue;
     }
     try {
-      const scanned = await scanLessonByQr(account, qrContent);
+      let scanned = await scanLessonByQr(account, qrContent);
+      if (!scanned.ok) {
+        // 签到码可能解析不出课堂号：改用"正在上课"的第一节
+        const listing = await lessonsOn(account.domain || DEFAULT_DOMAIN, account);
+        const first = listing.lessons && listing.lessons[0];
+        if (first && first.lessonId) {
+          scanned = { ok: true, lessonId: first.lessonId, code: 0, msg: '用当前课堂兜底' };
+        }
+      }
       if (!scanned.ok) {
         results.push({
           name: account.name,
