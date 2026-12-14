@@ -240,6 +240,41 @@ function activeTask(settings, nowMs) {
   return { __none: true }; // 有时间表但当前没命中
 }
 
+/// 二维码如果本身就是 dynamic-qr-code 接口链接，直接用会话 GET 一次。
+async function fetchDynamicQrUrl(account, qrUrl) {
+  try {
+    const res = await fetch(qrUrl, {
+      headers: headers(account.cookie, account.domain, account.bearer),
+    });
+    const text = await res.text();
+    let code = null;
+    let msg = '';
+    let data = null;
+    try {
+      const parsed = JSON.parse(text);
+      code = parsed.code;
+      msg = parsed.msg || '';
+      data = parsed.data;
+    } catch {
+      // 不是 JSON，保留原文
+    }
+    return {
+      ok: res.status < 400 && code === 0,
+      status: res.status,
+      code,
+      msg,
+      body: text.slice(0, 300),
+      data,
+    };
+  } catch (e) {
+    return { ok: false, status: 0, code: null, msg: String(e), body: '' };
+  }
+}
+
+function isDynamicQrUrl(s) {
+  return /dynamic-qr-code/i.test(s) && /^https?:\/\//i.test(s);
+}
+
 async function scanLessonByQr(account, qrContent) {
   const res = await fetch(`https://${account.domain}/api/v3/app/scan`, {
     method: 'POST',
@@ -278,6 +313,23 @@ async function signAllWithQr(env, qrContent) {
       continue;
     }
     try {
+      if (isDynamicQrUrl(qrContent)) {
+        const direct = await fetchDynamicQrUrl(account, qrContent);
+        if (direct.ok) {
+          results.push({
+            name: account.name,
+            ok: true,
+            detail: `直接打卡成功（HTTP ${direct.status}）`,
+          });
+          continue;
+        }
+        results.push({
+          name: account.name,
+          ok: false,
+          detail: `直连失败：HTTP ${direct.status} code=${direct.code} ${direct.msg} ${direct.body}`.slice(0, 200),
+        });
+        continue;
+      }
       let scanned = await scanLessonByQr(account, qrContent);
       if (!scanned.ok) {
         // 签到码可能解析不出课堂号：改用"正在上课"的第一节
