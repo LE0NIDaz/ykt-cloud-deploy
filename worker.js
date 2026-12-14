@@ -376,6 +376,125 @@ async function signAllWithQr(env, qrContent) {
   return results;
 }
 
+
+/// 临时探测：对 verify/checkin 的一组参数变体做验证，看看服务端校验了哪些东西。
+async function ticketProbe(env, qrContent) {
+  const accounts = await readAccounts(env);
+  if (!accounts.length) return { error: '没有账号' };
+  const account = accounts[0];
+  const out = [];
+
+  let tFromUrl = null;
+  try {
+    const q = new URL(qrContent).searchParams;
+    tFromUrl = q.get('t');
+  } catch {}
+
+  async function verify(label, body, extraHeaders = { 'X-App-Flow': 'v3' }) {
+    const res = await fetch(`https://${account.domain}/api/v3/app/qr-code/verify`, {
+      method: 'POST',
+      headers: { ...headers(account.cookie, account.domain), ...extraHeaders },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed = {};
+    try {
+      parsed = JSON.parse(text);
+    } catch {}
+    const d = parsed.data || {};
+    const bean = d.ScanBean || d.scanBean || d.scan || {};
+    const ticket = String(d.ticket || bean.ticket || '');
+    out.push({
+      label,
+      status: res.status,
+      code: parsed.code ?? null,
+      msg: parsed.msg || '',
+      ticketLen: ticket.length,
+      ticketHead: ticket.slice(0, 80),
+      looksJwt: ticket.split('.').length === 3,
+      raw: ticket ? '' : text.slice(0, 200),
+    });
+    return ticket;
+  }
+
+  const now = Date.now();
+
+  // a) 当前时间（正常流程）
+  await verify('a. 正常：qrTime=now', { qrContent, qrTime: now });
+  // b) 用 URL 里的 t 当 qrTime（关键：看服务端是否信客户端时间）
+  if (tFromUrl) {
+    await verify('b. qrTime=二维码里的 t', { qrContent, qrTime: Number(tFromUrl) });
+  }
+  // c) 不带 X-App-Flow
+  await verify('c. 不带 X-App-Flow', { qrContent, qrTime: now }, {});
+  // d) 不带 qrTime
+  await verify('d. 不带 qrTime', { qrContent });
+  // e) 篡改签名 s 的最后一位
+  let tampered = qrContent;
+  try {
+    const u = new URL(qrContent);
+    const s = u.searchParams.get('s') || '';
+    if (s) {
+      const last = s.slice(-1);
+      const flipped = last === '0' ? '1' : '0';
+      u.searchParams.set('s', s.slice(0, -1) + flipped);
+      tampered = u.toString();
+    }
+  } catch {}
+  if (tampered !== qrContent) {
+    await verify('e. 篡改 s', { qrContent: tampered, qrTime: now });
+  }
+
+  // f) app/scan 能不能解析出 lessonId
+  let lessonId = '';
+  try {
+    const res = await fetch(`https://${account.domain}/api/v3/app/scan`, {
+      method: 'POST',
+      headers: headers(account.cookie, account.domain),
+      body: JSON.stringify({ scan_url: qrContent, url: qrContent }),
+    });
+    const parsed = await res.json().catch(() => ({}));
+    const d = parsed.data || {};
+    lessonId = String(d.value || d.lessonId || d.lesson_id || '');
+    out.push({
+      label: 'f. app/scan',
+      status: res.status,
+      code: parsed.code ?? null,
+      msg: parsed.msg || '',
+      lessonId,
+    });
+  } catch (e) {
+    out.push({ label: 'f. app/scan', error: String(e) });
+  }
+
+  // g) 带伪造 ticket 的 checkin（看服务端是否校验 ticket 内容）
+  if (lessonId) {
+    try {
+      const res = await fetch(`https://${account.domain}/api/v3/lesson/checkin`, {
+        method: 'POST',
+        headers: headers(account.cookie, account.domain),
+        body: JSON.stringify({
+          source: 21,
+          lessonId,
+          joinIfNotIn: true,
+          ticket: 'probe-fake-ticket',
+        }),
+      });
+      const parsed = await res.json().catch(() => ({}));
+      out.push({
+        label: 'g. checkin + 伪造 ticket',
+        status: res.status,
+        code: parsed.code ?? null,
+        msg: parsed.msg || '',
+      });
+    } catch (e) {
+      out.push({ label: 'g. checkin + 伪造 ticket', error: String(e) });
+    }
+  }
+
+  return { account: account.name, qrHost: account.domain, results: out };
+}
+
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
@@ -788,6 +907,19 @@ export default {
       await writeAccounts(env, accounts);
       await record(env, `已删除账号：${name}`);
       return json({ ok: true, count: accounts.length });
+    }
+
+    if (url.pathname === '/api/ticket-probe' && request.method === 'POST') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ ok: false, error: '请求不是 JSON' }, 400);
+      }
+      const qrContent = String(body.qrContent || '').trim();
+      if (!qrContent) return json({ ok: false, error: '缺少 qrContent' }, 400);
+      const result = await ticketProbe(env, qrContent);
+      return json(result);
     }
 
     if (url.pathname === '/api/qr' && request.method === 'POST') {
