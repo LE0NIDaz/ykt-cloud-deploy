@@ -399,10 +399,20 @@ async function xprobe(env, lessonId, accountName) {
   const host = account.domain || DEFAULT_DOMAIN;
   const csrf = csrfFromCookie(account.cookie);
 
+  let classroomId = '';
   if (!lessonId) {
     const listing = await lessonsOn(host, account);
-    lessonId = (listing.lessons && listing.lessons[0] && listing.lessons[0].lessonId) || '';
-    out.push({ step: '取当前课堂', lessonId, error: listing.error || '' });
+    const first = (listing.lessons && listing.lessons[0]) || {};
+    lessonId = first.lessonId || '';
+    classroomId = first.classroomId || '';
+    out.push({
+      step: '取当前课堂',
+      lessonId,
+      classroomId,
+      keys: Object.keys(first),
+      sample: JSON.stringify(first).slice(0, 200),
+      error: listing.error || '',
+    });
   }
 
   // 网页端（PC Web）风格的头
@@ -464,6 +474,22 @@ async function xprobe(env, lessonId, accountName) {
   await hit('W5. web_check_in (web, 空 body)', '/api/lesson/web_check_in', {
     method: 'POST',
     body: JSON.stringify({}),
+  }, webHeaders);
+  await hit('W6. web_check_in {lesson_id: classroomId}', '/api/lesson/web_check_in', {
+    method: 'POST',
+    body: JSON.stringify({ lesson_id: classroomId }),
+  }, webHeaders);
+  await hit('W7. web_check_in {lesson_id, classroomId}', '/api/lesson/web_check_in', {
+    method: 'POST',
+    body: JSON.stringify({ lesson_id: lessonId, classroom_id: classroomId }),
+  }, webHeaders);
+  await hit('W8. web_check_in {lesson_id, source:21}', '/api/lesson/web_check_in', {
+    method: 'POST',
+    body: JSON.stringify({ lesson_id: lessonId, source: 21 }),
+  }, webHeaders);
+  await hit('W9. web_check_in {lesson_id, lessonId, classroomId}', '/api/lesson/web_check_in', {
+    method: 'POST',
+    body: JSON.stringify({ lesson_id: lessonId, lessonId, classroomId }),
   }, webHeaders);
 
   return { account: account.name, lessonId: lessonId || '', results: out };
