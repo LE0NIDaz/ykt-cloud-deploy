@@ -453,6 +453,81 @@ async function pptProbe(env, lessonId, accountName) {
   return out;
 }
 
+
+async function pptScan(env, accountName) {
+  const accounts = await readAccounts(env);
+  const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
+  if (!account) return { error: '没有账号' };
+  const host = account.domain || DEFAULT_DOMAIN;
+  const h = headers(account.cookie, host);
+  const out = { account: account.name, tried: [], hit: null };
+
+  let items = [];
+  try {
+    const r = await fetch(`https://${host}/api/v3/activities/received/`, {
+      method: 'POST',
+      headers: { ...h, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ size: 30, type: [14], beginTime: null, endTime: null }),
+    });
+    const j = await r.json().catch(() => ({}));
+    const data = j.data;
+    if (Array.isArray(data)) items = data;
+    else if (data && Array.isArray(data.list)) items = data.list;
+    else if (data && Array.isArray(data.items)) items = data.items;
+  } catch (e) {
+    return { error: String(e) };
+  }
+
+  for (const item of items.slice(0, 10)) {
+    const lessonId = String(item.coursewareId || '');
+    if (!lessonId) continue;
+    try {
+      const r = await fetch(
+        `https://${host}/api/v3/classroom-report/student/detail?lesson_id=${encodeURIComponent(lessonId)}&front_time=${Date.now()}`,
+        { headers: h },
+      );
+      const j = await r.json().catch(() => ({}));
+      const d = j.data || {};
+      const plist = d.presentation || [];
+      out.tried.push({ lessonId, title: item.coursewareTitle, pres: Array.isArray(plist) ? plist.length : -1 });
+      if (!Array.isArray(plist) || !plist.length) continue;
+
+      for (const pres of plist.slice(0, 2)) {
+        const pid = pres.presentationId || pres.presentation_id || pres.id;
+        if (!pid) continue;
+        const r2 = await fetch(
+          `https://${host}/api/v3/classroom-report/student/ppt?lesson_id=${encodeURIComponent(lessonId)}&presentationId=${encodeURIComponent(pid)}`,
+          { headers: h },
+        );
+        const j2 = await r2.json().catch(() => ({}));
+        const data = j2.data || {};
+        const slides = data.slideList || [];
+        const withProblem = slides.filter((s) => s && s.problem != null);
+        out.hit = {
+          lessonId,
+          presentationId: pid,
+          pptStatus: r2.status,
+          code: j2.code,
+          dataKeys: Object.keys(data),
+          dataTypes: Object.keys(data).reduce((a, k) => {
+            a[k] = Array.isArray(data[k]) ? `array(${data[k].length})` : typeof data[k];
+            return a;
+          }, {}),
+          slideCount: slides.length,
+          firstSlideKeys: slides[0] ? Object.keys(slides[0]).slice(0, 40) : null,
+          withProblemCount: withProblem.length,
+          problemSample: withProblem[0] ? JSON.stringify(withProblem[0].problem).slice(0, 500) : null,
+          slideProblemSample: slides[0] && slides[0].problem ? Object.keys(slides[0].problem) : null,
+        };
+        if (withProblem.length) return out;
+      }
+    } catch (e) {
+      out.tried.push({ lessonId, error: String(e) });
+    }
+  }
+  return out;
+}
+
 async function xprobe(env, lessonId, accountName) {
   const accounts = await readAccounts(env);
   const account = accountName
@@ -1121,6 +1196,14 @@ export default {
       await writeAccounts(env, accounts);
       await record(env, `已删除账号：${name}`);
       return json({ ok: true, count: accounts.length });
+    }
+
+    if (url.pathname === '/api/ppt-scan' && request.method === 'POST') {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {}
+      return json(await pptScan(env, body.account || ''));
     }
 
     if (url.pathname === '/api/ppt-probe' && request.method === 'POST') {
