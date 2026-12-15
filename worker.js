@@ -388,6 +388,62 @@ async function signAllWithQr(env, qrContent) {
 
 /// 临时探测：APP 之外可能漏校验的入口。
 /// 只做只读/无副作用的调用；上课时再跑一次看有没有返回内容。
+
+async function pptProbe(env, lessonId, accountName) {
+  const accounts = await readAccounts(env);
+  const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
+  if (!account) return { error: '没有账号' };
+  const host = account.domain || DEFAULT_DOMAIN;
+  const h = headers(account.cookie, host);
+  const out = { account: account.name, lessonId };
+  try {
+    const r = await fetch(
+      `https://${host}/api/v3/classroom-report/student/detail?lesson_id=${encodeURIComponent(lessonId)}&front_time=${Date.now()}`,
+      { headers: h },
+    );
+    const j = await r.json().catch(() => null);
+    out.detailStatus = r.status;
+    const d = (j && j.data) || {};
+    out.detailMsg = (j && j.msg) || '';
+    out.detailKeys = Object.keys(d);
+    const plist = d.presentation || d.presentations || [];
+    out.presentations = Array.isArray(plist) ? plist.slice(0, 3) : plist;
+    const pid = Array.isArray(plist) && plist[0]
+      ? plist[0].presentationId || plist[0].presentation_id || plist[0].id || null
+      : null;
+    if (pid) {
+      const r2 = await fetch(
+        `https://${host}/api/v3/classroom-report/student/ppt?lesson_id=${encodeURIComponent(lessonId)}&presentationId=${encodeURIComponent(pid)}`,
+        { headers: h },
+      );
+      const j2 = await r2.json().catch(() => null);
+      out.pptStatus = r2.status;
+      out.pptCode = j2 && j2.code;
+      const data = (j2 && j2.data) || {};
+      out.pptDataKeys = Object.keys(data);
+      out.pptDataTypes = Object.keys(data).reduce((acc, k) => {
+        acc[k] = Array.isArray(data[k]) ? `array(${data[k].length})` : typeof data[k];
+        return acc;
+      }, {});
+      const slides = data.slideList || [];
+      out.slideCount = slides.length;
+      out.firstSlideKeys = slides[0] ? Object.keys(slides[0]).slice(0, 30) : null;
+      const withProblem = slides.filter((s) => s && s.problem != null);
+      out.withProblemCount = withProblem.length;
+      if (withProblem[0]) {
+        const p0 = withProblem[0].problem;
+        out.problemSampleKeys = Object.keys(p0);
+        out.problemSampleType = p0.problemType;
+        out.problemSampleBodyLen = (p0.body || '').length;
+        out.problemSampleIndex = withProblem[0].index;
+      }
+    }
+  } catch (e) {
+    out.error = String(e);
+  }
+  return out;
+}
+
 async function xprobe(env, lessonId, accountName) {
   const accounts = await readAccounts(env);
   const account = accountName
@@ -1056,6 +1112,14 @@ export default {
       await writeAccounts(env, accounts);
       await record(env, `已删除账号：${name}`);
       return json({ ok: true, count: accounts.length });
+    }
+
+    if (url.pathname === '/api/ppt-probe' && request.method === 'POST') {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {}
+      return json(await pptProbe(env, body.lessonId || '', body.account || ''));
     }
 
     if (url.pathname === '/api/source-probe' && request.method === 'POST') {
