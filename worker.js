@@ -513,18 +513,45 @@ async function xprobe(env, lessonId, accountName) {
   } catch {}
   out.push({ step: '取 UserID', userId });
 
-  const q = encodeURIComponent;
-  for (const [label, path] of [
-    ['T4. get-token GET UserID+lesson_id', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lesson_id=${q(lessonId || '')}`],
-    ['T5. get-token GET UserID+lessonId', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lessonId=${q(lessonId || '')}`],
-    ['T6. get-token GET UserID only', `/api/legacy/lesson/get-token?UserID=${q(userId)}`],
-  ]) {
-    await hit(label, path, undefined, webHeaders);
+  // 先拿一个真实的 lessonToken（普通 checkin 会返回 JWT）
+  let lessonToken = '';
+  try {
+    const res = await fetch(`https://${host}/api/v3/lesson/checkin`, {
+      method: 'POST',
+      headers: headers(account.cookie, host),
+      body: JSON.stringify({ source: 21, lessonId, joinIfNotIn: true }),
+    });
+    const j = await res.json().catch(() => ({}));
+    lessonToken = String((j.data && j.data.lessonToken) || '');
+    out.push({ step: '取 lessonToken', len: lessonToken.length });
+  } catch (e) {
+    out.push({ step: '取 lessonToken', error: String(e) });
   }
-  await hit('T7. get-token POST UserID+lesson_id', '/api/legacy/lesson/get-token', {
-    method: 'POST',
-    body: JSON.stringify({ UserID: Number(userId) || 0, lesson_id: lessonId }),
-  }, webHeaders);
+
+  const q = encodeURIComponent;
+  const variants = [
+    ['T4. GET UserID+lesson_id (web头)', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lesson_id=${q(lessonId || '')}`, undefined, webHeaders],
+    ['T5. GET UserID+lessonId (web头)', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lessonId=${q(lessonId || '')}`, undefined, webHeaders],
+    ['T6. GET UserID only (web头)', `/api/legacy/lesson/get-token?UserID=${q(userId)}`, undefined, webHeaders],
+    ['T7. POST UserID+lesson_id (web头)', '/api/legacy/lesson/get-token', {
+      method: 'POST', body: JSON.stringify({ UserID: Number(userId) || 0, lesson_id: lessonId }),
+    }, webHeaders],
+    ['T8. GET + Bearer lessonToken', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lesson_id=${q(lessonId || '')}`, undefined,
+      { ...webHeaders, Authorization: `Bearer ${lessonToken}` }],
+    ['T9. GET + Authorization token', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lesson_id=${q(lessonId || '')}`, undefined,
+      { ...webHeaders, Authorization: lessonToken }],
+    ['T10. GET + App 头', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lesson_id=${q(lessonId || '')}`, undefined,
+      headers(account.cookie, host)],
+    ['T11. GET userid 小写', `/api/legacy/lesson/get-token?userid=${q(userId)}&lesson_id=${q(lessonId || '')}`, undefined, webHeaders],
+    ['T12. GET user_id', `/api/legacy/lesson/get-token?user_id=${q(userId)}&lesson_id=${q(lessonId || '')}`, undefined, webHeaders],
+    ['T13. GET x-user-id 头', `/api/legacy/lesson/get-token?lesson_id=${q(lessonId || '')}`, undefined,
+      { ...webHeaders, 'X-User-Id': userId }],
+    ['T14. GET token=lessonToken', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lesson_id=${q(lessonId || '')}&token=${q(lessonToken)}`, undefined, webHeaders],
+  ];
+
+  for (const [label, path, init, hdr] of variants) {
+    await hit(label, path, init, hdr);
+  }
 
   return { account: account.name, lessonId: lessonId || '', results: out };
 }
