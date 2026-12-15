@@ -379,6 +379,66 @@ async function signAllWithQr(env, qrContent) {
 }
 
 
+
+/// 临时探测：APP 之外可能漏校验的入口。
+/// 只做只读/无副作用的调用；上课时再跑一次看有没有返回内容。
+async function xprobe(env, lessonId) {
+  const account = (await readAccounts(env))[0];
+  if (!account) return { error: '没有账号' };
+
+  const out = [];
+  const host = account.domain || DEFAULT_DOMAIN;
+
+  // 没有显式 lessonId 时，用当前正在上课的第一节
+  if (!lessonId) {
+    const listing = await lessonsOn(host, account);
+    lessonId = (listing.lessons && listing.lessons[0] && listing.lessons[0].lessonId) || '';
+    out.push({ step: '取当前课堂', lessonId, error: listing.error || '' });
+  }
+
+  async function hit(step, path, init) {
+    try {
+      const res = await fetch(`https://${host}${path}`, {
+        ...init,
+        headers: headers(account.cookie, host, account.bearer),
+      });
+      const text = await res.text();
+      let code = null;
+      let msg = '';
+      try {
+        const j = JSON.parse(text);
+        code = j.code ?? null;
+        msg = j.msg || '';
+      } catch {}
+      out.push({
+        step,
+        status: res.status,
+        code,
+        msg,
+        body: text.slice(0, 240),
+      });
+    } catch (e) {
+      out.push({ step, error: String(e) });
+    }
+  }
+
+  await hit('1. dynamic-qr-code/current', '/api/v3/lesson/checkin/dynamic-qr-code/current');
+  await hit('2. dynamic-qr-code/current?lessonId', `/api/v3/lesson/checkin/dynamic-qr-code/current?lessonId=${encodeURIComponent(lessonId || '')}`);
+  await hit('3. dynamic-qr', `/api/v3/lesson/checkin/dynamic-qr?lessonId=${encodeURIComponent(lessonId || '')}`);
+  await hit('4. dynamic', `/api/v3/lesson/checkin/dynamic?lessonId=${encodeURIComponent(lessonId || '')}`);
+  await hit('5. web_check_in (GET)', '/api/lesson/web_check_in');
+  await hit('6. web_check_in (POST lessonId)', '/api/lesson/web_check_in', {
+    method: 'POST',
+    body: JSON.stringify({ lessonId }),
+  });
+  await hit('7. web_check_in (POST lesson_id)', '/api/lesson/web_check_in', {
+    method: 'POST',
+    body: JSON.stringify({ lesson_id: lessonId }),
+  });
+
+  return { account: account.name, lessonId: lessonId || '', results: out };
+}
+
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
@@ -791,6 +851,15 @@ export default {
       await writeAccounts(env, accounts);
       await record(env, `已删除账号：${name}`);
       return json({ ok: true, count: accounts.length });
+    }
+
+    if (url.pathname === '/api/xprobe' && request.method === 'POST') {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {}
+      const result = await xprobe(env, body.lessonId || '');
+      return json(result);
     }
 
     if (url.pathname === '/api/qr' && request.method === 'POST') {
