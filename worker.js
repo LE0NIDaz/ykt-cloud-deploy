@@ -89,12 +89,14 @@ function json(data, status = 200) {
 const CLIENT_HEADERS = {
   brand: 'google Pixel 9 Pro',
   buildnumber: '1610',
-  xtua: 'client=app&tag=1.3.3&platform=Android',
+  xtua: 'client=app&tag=1.3.7&platform=Android',
   systemversion: '16',
   incremental: '14624737',
   isphysicaldevice: 'true',
   xtbz: 'ykt',
   'x-client': 'app',
+  'x-app-flow': 'v3',
+  version: '1.3.7',
 };
 
 function headers(cookie, domain, auth) {
