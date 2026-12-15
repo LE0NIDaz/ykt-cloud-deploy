@@ -501,6 +501,31 @@ async function xprobe(env, lessonId, accountName) {
     body: JSON.stringify({ source: 21, lessonId, joinIfNotIn: true }),
   }, headers(account.cookie, host));
 
+  // 取 UserID：用 T3 的 lessonToken（JWT）payload 或 basic-info
+  let userId = '';
+  try {
+    const infoRes = await fetch(`https://${host}/api/v3/user/basic-info`, {
+      headers: headers(account.cookie, host),
+    });
+    const info = await infoRes.json().catch(() => ({}));
+    const d = info.data || {};
+    userId = String(d.userId || d.user_id || d.id || '');
+  } catch {}
+  out.push({ step: '取 UserID', userId });
+
+  const q = encodeURIComponent;
+  for (const [label, path] of [
+    ['T4. get-token GET UserID+lesson_id', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lesson_id=${q(lessonId || '')}`],
+    ['T5. get-token GET UserID+lessonId', `/api/legacy/lesson/get-token?UserID=${q(userId)}&lessonId=${q(lessonId || '')}`],
+    ['T6. get-token GET UserID only', `/api/legacy/lesson/get-token?UserID=${q(userId)}`],
+  ]) {
+    await hit(label, path, undefined, webHeaders);
+  }
+  await hit('T7. get-token POST UserID+lesson_id', '/api/legacy/lesson/get-token', {
+    method: 'POST',
+    body: JSON.stringify({ UserID: Number(userId) || 0, lesson_id: lessonId }),
+  }, webHeaders);
+
   return { account: account.name, lessonId: lessonId || '', results: out };
 }
 
