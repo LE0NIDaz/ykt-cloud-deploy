@@ -273,6 +273,12 @@ async function fetchDynamicQrUrl(account, qrUrl) {
   }
 }
 
+
+function csrfFromCookie(cookie) {
+  const m = /csrftoken=([^;]+)/.exec(cookie || '');
+  return m ? m[1] : '';
+}
+
 function isDynamicQrUrl(s) {
   return /dynamic-qr-code/i.test(s) && /^https?:\/\//i.test(s);
 }
@@ -396,11 +402,16 @@ async function xprobe(env, lessonId) {
     out.push({ step: '取当前课堂', lessonId, error: listing.error || '' });
   }
 
+  const csrf = csrfFromCookie(account.cookie);
+
   async function hit(step, path, init) {
     try {
+      const extra = path.includes('web_check_in')
+        ? { 'X-CSRFToken': csrf }
+        : {};
       const res = await fetch(`https://${host}${path}`, {
         ...init,
-        headers: headers(account.cookie, host, account.bearer),
+        headers: { ...headers(account.cookie, host, account.bearer), ...extra },
       });
       const text = await res.text();
       let code = null;
