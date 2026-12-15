@@ -491,6 +491,15 @@ async function xprobe(env, lessonId, accountName) {
     method: 'POST',
     body: JSON.stringify({ lesson_id: lessonId, lessonId, classroomId }),
   }, webHeaders);
+  await hit('T1. legacy get-token (GET)', `/api/legacy/lesson/get-token?lesson_id=${encodeURIComponent(lessonId || '')}`, undefined, webHeaders);
+  await hit('T2. legacy get-token (POST)', '/api/legacy/lesson/get-token', {
+    method: 'POST',
+    body: JSON.stringify({ lesson_id: lessonId }),
+  }, webHeaders);
+  await hit('T3. checkin app-style', '/api/v3/lesson/checkin', {
+    method: 'POST',
+    body: JSON.stringify({ source: 21, lessonId, joinIfNotIn: true }),
+  }, headers(account.cookie, host));
 
   return { account: account.name, lessonId: lessonId || '', results: out };
 }
