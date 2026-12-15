@@ -406,6 +406,15 @@ async function pptProbe(env, lessonId, accountName) {
     const d = (j && j.data) || {};
     out.detailMsg = (j && j.msg) || '';
     out.detailKeys = Object.keys(d);
+    out.dataTypes = Object.keys(d).reduce((acc, k) => {
+      const v = d[k];
+      acc[k] = Array.isArray(v) ? `array(${v.length})` : (v && typeof v === 'object' ? `object(${Object.keys(v).slice(0, 8).join(',')})` : typeof v);
+      return acc;
+    }, {});
+    for (const k of ['problem', 'quiz', 'presentation', 'detail']) {
+      const v = d[k];
+      if (v != null) out['sample_' + k] = JSON.stringify(v).slice(0, 600);
+    }
     const plist = d.presentation || d.presentations || [];
     out.presentations = Array.isArray(plist) ? plist.slice(0, 3) : plist;
     const pid = Array.isArray(plist) && plist[0]
