@@ -388,8 +388,11 @@ async function signAllWithQr(env, qrContent) {
 
 /// 临时探测：APP 之外可能漏校验的入口。
 /// 只做只读/无副作用的调用；上课时再跑一次看有没有返回内容。
-async function xprobe(env, lessonId) {
-  const account = (await readAccounts(env))[0];
+async function xprobe(env, lessonId, accountName) {
+  const accounts = await readAccounts(env);
+  const account = accountName
+    ? accounts.find((a) => a.name === accountName) || accounts[0]
+    : accounts[0];
   if (!account) return { error: '没有账号' };
 
   const out = [];
@@ -885,7 +888,7 @@ export default {
       try {
         body = await request.json();
       } catch {}
-      const result = await xprobe(env, body.lessonId || '');
+      const result = await xprobe(env, body.lessonId || '', body.account || '');
       return json(result);
     }
 
