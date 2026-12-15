@@ -573,6 +573,26 @@ async function xprobe(env, lessonId, accountName) {
     );
   }
 
+  // 教师端/签到相关的全部候选接口扫一遍（只读 GET）
+  const sweepPaths = [
+    '/api/v3/lesson/checkin/active',
+    '/api/v3/lesson/checkin/current',
+    '/api/v3/lesson/checkin/detail',
+    '/api/v3/lesson/checkin/dynamic',
+    '/api/v3/lesson/checkin/dynamic-qr',
+    '/api/v3/lesson/checkin/dynamic-qr-code',
+    '/api/v3/lesson/checkin/dynamic-qr-code/current',
+    '/api/v3/lesson/checkin/info',
+    '/api/v3/lesson/checkin/latest',
+    '/api/v3/lesson/checkin/list',
+    '/api/v3/lesson/checkin/qr',
+    '/api/v3/lesson/checkin/status',
+  ];
+  for (const path of sweepPaths) {
+    await hit('S ' + path.replace('/api/v3/lesson/checkin', 'ck'), `${path}?lessonId=${q(lessonId || '')}`, undefined,
+      headers(account.cookie, host));
+  }
+
   return { account: account.name, lessonId: lessonId || '', results: out };
 }
 
