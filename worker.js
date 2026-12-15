@@ -590,7 +590,7 @@ async function xprobe(env, lessonId, accountName) {
   ];
   for (const path of sweepPaths) {
     await hit('S ' + path.replace('/api/v3/lesson/checkin', 'ck'), `${path}?lessonId=${q(lessonId || '')}`, undefined,
-      headers(account.cookie, host));
+      { ...headers(account.cookie, host), Authorization: `Bearer ${lessonToken}` });
   }
 
   return { account: account.name, lessonId: lessonId || '', results: out };
