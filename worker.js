@@ -394,58 +394,74 @@ async function xprobe(env, lessonId) {
 
   const out = [];
   const host = account.domain || DEFAULT_DOMAIN;
+  const csrf = csrfFromCookie(account.cookie);
 
-  // 没有显式 lessonId 时，用当前正在上课的第一节
   if (!lessonId) {
     const listing = await lessonsOn(host, account);
     lessonId = (listing.lessons && listing.lessons[0] && listing.lessons[0].lessonId) || '';
     out.push({ step: '取当前课堂', lessonId, error: listing.error || '' });
   }
 
-  const csrf = csrfFromCookie(account.cookie);
+  // 网页端（PC Web）风格的头
+  const webHeaders = {
+    Cookie: account.cookie,
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    Origin: `https://${host}`,
+    Referer: `https://${host}/`,
+    'X-CSRFToken': csrf,
+    'X-Requested-With': 'XMLHttpRequest',
+  };
 
-  async function hit(step, path, init) {
+  async function hit(step, path, init, headersOverride) {
     try {
-      const extra = path.includes('web_check_in')
-        ? { 'X-CSRFToken': csrf }
-        : {};
       const res = await fetch(`https://${host}${path}`, {
         ...init,
-        headers: { ...headers(account.cookie, host, account.bearer), ...extra },
+        headers: headersOverride || headers(account.cookie, host, account.bearer),
       });
       const text = await res.text();
       let code = null;
       let msg = '';
       try {
         const j = JSON.parse(text);
-        code = j.code ?? null;
-        msg = j.msg || '';
+        code = j.code ?? j.errorcode ?? null;
+        msg = j.msg || j.errormsg || '';
       } catch {}
-      out.push({
-        step,
-        status: res.status,
-        code,
-        msg,
-        body: text.slice(0, 240),
-      });
+      out.push({ step, status: res.status, code, msg, body: text.slice(0, 260) });
     } catch (e) {
       out.push({ step, error: String(e) });
     }
   }
 
-  await hit('1. dynamic-qr-code/current', '/api/v3/lesson/checkin/dynamic-qr-code/current');
-  await hit('2. dynamic-qr-code/current?lessonId', `/api/v3/lesson/checkin/dynamic-qr-code/current?lessonId=${encodeURIComponent(lessonId || '')}`);
-  await hit('3. dynamic-qr', `/api/v3/lesson/checkin/dynamic-qr?lessonId=${encodeURIComponent(lessonId || '')}`);
-  await hit('4. dynamic', `/api/v3/lesson/checkin/dynamic?lessonId=${encodeURIComponent(lessonId || '')}`);
-  await hit('5. web_check_in (GET)', '/api/lesson/web_check_in');
-  await hit('6. web_check_in (POST lessonId)', '/api/lesson/web_check_in', {
+  // —— App 头 ——
+  await hit('A1. current (app)', '/api/v3/lesson/checkin/dynamic-qr-code/current');
+  await hit('A2. web_check_in (app 头 + csrf)', '/api/lesson/web_check_in', {
     method: 'POST',
     body: JSON.stringify({ lessonId }),
-  });
-  await hit('7. web_check_in (POST lesson_id)', '/api/lesson/web_check_in', {
+  }, { ...headers(account.cookie, host, account.bearer), 'X-CSRFToken': csrf });
+
+  // —— PC Web 头 ——
+  await hit('W1. current (web)', '/api/v3/lesson/checkin/dynamic-qr-code/current', undefined, webHeaders);
+  await hit(
+    'W2. current?lessonId (web)',
+    `/api/v3/lesson/checkin/dynamic-qr-code/current?lessonId=${encodeURIComponent(lessonId || '')}`,
+    undefined,
+    webHeaders,
+  );
+  await hit('W3. web_check_in (web, lessonId)', '/api/lesson/web_check_in', {
+    method: 'POST',
+    body: JSON.stringify({ lessonId }),
+  }, webHeaders);
+  await hit('W4. web_check_in (web, lesson_id)', '/api/lesson/web_check_in', {
     method: 'POST',
     body: JSON.stringify({ lesson_id: lessonId }),
-  });
+  }, webHeaders);
+  await hit('W5. web_check_in (web, 空 body)', '/api/lesson/web_check_in', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  }, webHeaders);
 
   return { account: account.name, lessonId: lessonId || '', results: out };
 }
