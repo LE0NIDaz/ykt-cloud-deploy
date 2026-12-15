@@ -469,7 +469,10 @@ async function pptScan(env, accountName) {
       headers: { ...h, 'Content-Type': 'application/json' },
       body: JSON.stringify({ size: 30, type: [14], beginTime: null, endTime: null }),
     });
-    const j = await r.json().catch(() => ({}));
+    const raw = await r.text();
+    // 课件 id 是 19 位数字，直接 JSON.parse 会丢精度，先给数字值加引号
+    const fixed = raw.replace(/("coursewareId"\s*:\s*)(\d+)/g, '$1"$2"');
+    const j = JSON.parse(fixed || '{}');
     const data = j.data;
     if (Array.isArray(data)) items = data;
     else if (data && Array.isArray(data.list)) items = data.list;
