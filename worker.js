@@ -558,6 +558,21 @@ async function xprobe(env, lessonId, accountName) {
     await hit(label, path, init, hdr);
   }
 
+  // 额外：legacy 接口可能读的是长江专属 cookie 名（sessionid_cj / sessionid_cjdx）
+  const sidMatch = /(?:^|;\s*)sessionid=([^;]+)/.exec(account.cookie || '');
+  if (sidMatch) {
+    const sidValue = sidMatch[1];
+    const cookieWithAliases =
+      `${account.cookie}; sessionid_cj=${sidValue}; sessionid_cjdx=${sidValue}`;
+    const webHeadersAlias = { ...webHeaders, Cookie: cookieWithAliases };
+    await hit(
+      'T15. get-token + sessionid_cj 别名 cookie',
+      `/api/legacy/lesson/get-token?UserID=${q(userId)}&lesson_id=${q(lessonId || '')}`,
+      undefined,
+      webHeadersAlias,
+    );
+  }
+
   return { account: account.name, lessonId: lessonId || '', results: out };
 }
 
