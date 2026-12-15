@@ -512,6 +512,11 @@ async function xprobe(env, lessonId, accountName) {
     userId = String(d.userId || d.user_id || d.id || '');
   } catch {}
   out.push({ step: '取 UserID', userId });
+  const cookieNames = String(account.cookie || '')
+    .split(';')
+    .map((x) => x.split('=')[0].trim())
+    .filter(Boolean);
+  out.push({ step: 'cookie 名称', cookieNames });
 
   // 先拿一个真实的 lessonToken（普通 checkin 会返回 JWT）
   let lessonToken = '';
