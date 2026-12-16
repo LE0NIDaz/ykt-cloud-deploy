@@ -480,6 +480,30 @@ async function qrProbe(env, accountName, lessonId) {
   return out;
 }
 
+
+// 临时：按教师桌面端真实接口探测动态二维码。
+async function teacherQrProbe(env, accountName, lessonId, classroomId) {
+  const accounts = await readAccounts(env);
+  const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
+  if (!account) return { error: '没有账号' };
+  const host = account.domain || DEFAULT_DOMAIN;
+  const out = { account: account.name, host, results: [] };
+  const get = async (label, path) => {
+    try {
+      const res = await fetch(`https://${host}${path}`, { headers: headers(account.cookie, host) });
+      const text = await res.text();
+      out.results.push({ label, status: res.status, body: text.slice(0, 400) });
+    } catch (e) {
+      out.results.push({ label, error: String(e) });
+    }
+  };
+  await get('lesson basic-info', `/api/v3/lesson/basic-info?lesson_id=${encodeURIComponent(lessonId)}`);
+  await get('classroom basic-info', `/api/v3/classroom/basic-info?classroom_id=${encodeURIComponent(classroomId)}`);
+  await get('fetch-dynamic-invitation', '/api/v3/lesson/fetch-dynamic-invitation?v=2');
+  await get('get-invitation', '/api/v3/lesson/get-invitation');
+  return out;
+}
+
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
@@ -734,6 +758,12 @@ export default {
       let body = {};
       try { body = await request.json(); } catch {}
       return json(await qrProbe(env, body.account || '', body.lessonId || ''));
+    }
+
+    if (url.pathname === '/api/teacher-qr-probe' && request.method === 'POST') {
+      let body = {};
+      try { body = await request.json(); } catch {}
+      return json(await teacherQrProbe(env, body.account || '', body.lessonId || '', body.classroomId || ''));
     }
 
     if (url.pathname === '/api/status') {
