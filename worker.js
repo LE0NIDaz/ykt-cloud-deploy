@@ -390,7 +390,7 @@ async function signAllWithQr(env, qrContent) {
 
 
 // 临时探测：给别的站点（荷塘/黄河/标准）用，看接口是否同一套。
-async function otherProbe(env, accountName, lessonId, qrContent) {
+async function otherProbe(env, accountName, lessonId, qrContent, inviteCode) {
   const accounts = await readAccounts(env);
   const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
   if (!account) return { error: '没有账号' };
@@ -422,6 +422,18 @@ async function otherProbe(env, accountName, lessonId, qrContent) {
   ]) {
     try { out.steps.push({ label, ...(await post(path, body, extra)) }); }
     catch (e) { out.steps.push({ label, error: String(e) }); }
+  }
+  if (inviteCode) {
+    for (const [label, path, body] of [
+      ['notkn/checkin invite(5位)', '/api/v3/lesson/notkn/checkin', { source: 14, inviteCode }],
+      ['web_check_in invite', '/api/lesson/web_check_in', { invite_code: inviteCode, source: 14 }],
+      ['web_check_in invite+lesson', '/api/lesson/web_check_in', { invite_code: inviteCode, source: 14, lessonId }],
+    ]) {
+      try {
+        const extra = { 'X-CSRFToken': csrfFromCookie(account.cookie || ''), Referer: `https://${host}/`, Origin: `https://${host}` };
+        out.steps.push({ label, ...(await post(path, body, extra)) });
+      } catch (e) { out.steps.push({ label, error: String(e) }); }
+    }
   }
   if (qrContent) {
     try { out.steps.push({ label: 'app/scan', ...(await post('/api/v3/app/scan', { url: qrContent })) }); }
@@ -679,7 +691,7 @@ export default {
     if (url.pathname === '/api/other-probe' && request.method === 'POST') {
       let body = {};
       try { body = await request.json(); } catch {}
-      return json(await otherProbe(env, body.account || '', body.lessonId || '', body.qrContent || ''));
+      return json(await otherProbe(env, body.account || '', body.lessonId || '', body.qrContent || '', body.inviteCode || ''));
     }
 
     if (url.pathname === '/api/status') {
