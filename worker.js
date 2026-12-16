@@ -19,7 +19,7 @@ const UA =
 const DEFAULT_DOMAIN = 'www.yuketang.cn';
 
 // 没有显式域名时依次尝试（长江雨课堂是 changjiang）
-const CANDIDATE_DOMAINS = ['www.yuketang.cn', 'changjiang.yuketang.cn'];
+const CANDIDATE_DOMAINS = ['www.yuketang.cn', 'changjiang.yuketang.cn', 'pro.yuketang.cn', 'huanghe.yuketang.cn'];
 
 // ---------------------------------------------------------------- 加密
 
@@ -388,6 +388,50 @@ async function signAllWithQr(env, qrContent) {
 
 
 
+
+// 临时探测：给别的站点（荷塘/黄河/标准）用，看接口是否同一套。
+async function otherProbe(env, accountName, lessonId, qrContent) {
+  const accounts = await readAccounts(env);
+  const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
+  if (!account) return { error: '没有账号' };
+  const host = account.domain || DEFAULT_DOMAIN;
+  const out = { account: account.name, host, steps: [] };
+  const listing = await lessonsOn(host, account);
+  out.onLesson = { error: listing.error, lessons: (listing.lessons || []).slice(0, 5) };
+  if (!lessonId) lessonId = (listing.lessons && listing.lessons[0] && listing.lessons[0].lessonId) || '';
+  out.lessonId = lessonId;
+  if (!lessonId) return out;
+
+  const post = async (path, body, extra) => {
+    const res = await fetch(`https://${host}${path}`, {
+      method: 'POST',
+      headers: { ...headers(account.cookie, host), ...(extra || {}) },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    let code = null;
+    let msg = '';
+    try { const j = JSON.parse(text); code = j.code ?? null; msg = j.msg || ''; } catch {}
+    return { status: res.status, code, msg, body: text.slice(0, 200) };
+  };
+
+  for (const [label, path, body, extra] of [
+    ['checkin s21+join', '/api/v3/lesson/checkin', { source: 21, lessonId, joinIfNotIn: true }],
+    ['checkin s5', '/api/v3/lesson/checkin', { source: 5, lessonId }],
+    ['checkin s1', '/api/v3/lesson/checkin', { source: 1, lessonId }],
+  ]) {
+    try { out.steps.push({ label, ...(await post(path, body, extra)) }); }
+    catch (e) { out.steps.push({ label, error: String(e) }); }
+  }
+  if (qrContent) {
+    try { out.steps.push({ label: 'app/scan', ...(await post('/api/v3/app/scan', { url: qrContent })) }); }
+    catch (e) { out.steps.push({ label: 'app/scan', error: String(e) }); }
+    try { out.steps.push({ label: 'qr-code/verify', ...(await post('/api/v3/app/qr-code/verify', { qrContent, qrTime: Date.now() }, { 'X-App-Flow': 'v3' })) }); }
+    catch (e) { out.steps.push({ label: 'qr-code/verify', error: String(e) }); }
+  }
+  return out;
+}
+
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
@@ -631,6 +675,12 @@ export default {
       return json({ ok: false, error: '口令错误' }, 401);
     }
 
+
+    if (url.pathname === '/api/other-probe' && request.method === 'POST') {
+      let body = {};
+      try { body = await request.json(); } catch {}
+      return json(await otherProbe(env, body.account || '', body.lessonId || '', body.qrContent || ''));
+    }
 
     if (url.pathname === '/api/status') {
       const accounts = await readAccounts(env);
