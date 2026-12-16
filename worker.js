@@ -444,6 +444,42 @@ async function otherProbe(env, accountName, lessonId, qrContent, inviteCode) {
   return out;
 }
 
+
+// 临时：教师视角探测“当前动态二维码”相关接口（GET/POST 各试一次）。
+async function qrProbe(env, accountName, lessonId) {
+  const accounts = await readAccounts(env);
+  const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
+  if (!account) return { error: '没有账号' };
+  const host = account.domain || DEFAULT_DOMAIN;
+  const out = { account: account.name, lessonId, steps: [] };
+  const paths = [
+    '/api/v3/lesson/checkin/dynamic-qr-code/current',
+    '/api/v3/lesson/checkin/dynamic-qr-code',
+    '/api/v3/lesson/checkin/dynamic-qr',
+    '/api/v3/lesson/checkin/dynamic',
+    '/api/v3/lesson/checkin/current',
+    '/api/v3/lesson/checkin/latest',
+    '/api/v3/lesson/checkin/active',
+  ];
+  for (const path of paths) {
+    for (const method of ['GET', 'POST']) {
+      const url = `https://${host}${path}?lessonId=${encodeURIComponent(lessonId || '')}`;
+      try {
+        const res = await fetch(url, {
+          method,
+          headers: { ...headers(account.cookie, host), ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
+          body: method === 'POST' ? JSON.stringify({ lessonId }) : undefined,
+        });
+        const text = await res.text();
+        out.steps.push({ path, method, status: res.status, body: text.slice(0, 160) });
+      } catch (e) {
+        out.steps.push({ path, method, error: String(e) });
+      }
+    }
+  }
+  return out;
+}
+
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
@@ -692,6 +728,12 @@ export default {
       let body = {};
       try { body = await request.json(); } catch {}
       return json(await otherProbe(env, body.account || '', body.lessonId || '', body.qrContent || '', body.inviteCode || ''));
+    }
+
+    if (url.pathname === '/api/qr-probe' && request.method === 'POST') {
+      let body = {};
+      try { body = await request.json(); } catch {}
+      return json(await qrProbe(env, body.account || '', body.lessonId || ''));
     }
 
     if (url.pathname === '/api/status') {
