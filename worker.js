@@ -386,53 +386,6 @@ async function signAllWithQr(env, qrContent) {
 
 
 
-/// 关键实验：同样的 cookie，只改 source 调 checkin，看哪些 source 能过动态码校验。
-async function sourceProbe(env, lessonId, accountName) {
-  const accounts = await readAccounts(env);
-  const account = accountName
-    ? accounts.find((a) => a.name === accountName) || accounts[0]
-    : accounts[0];
-  if (!account) return { error: '没有账号' };
-
-  const host = account.domain || DEFAULT_DOMAIN;
-  if (!lessonId) {
-    const listing = await lessonsOn(host, account);
-    lessonId = (listing.lessons && listing.lessons[0] && listing.lessons[0].lessonId) || '';
-  }
-  if (!lessonId) return { error: '没有正在进行的课堂' };
-
-  const out = [];
-  const cases = [
-    ['s21 + joinIfNotIn (App 现行)', { source: 21, lessonId, joinIfNotIn: true }],
-    ['s5 (网页 fullscreen)', { source: 5, lessonId }],
-    ['s1 (开课端)', { source: 1, lessonId }],
-    ['s14 (邀请码)', { source: 14, lessonId }],
-    ['s21 不带 joinIfNotIn', { source: 21, lessonId }],
-  ];
-
-  for (const [label, body] of cases) {
-    try {
-      const res = await fetch(`https://${host}/api/v3/lesson/checkin`, {
-        method: 'POST',
-        headers: headers(account.cookie, host),
-        body: JSON.stringify(body),
-      });
-      const text = await res.text();
-      let code = null;
-      let msg = '';
-      try {
-        const j = JSON.parse(text);
-        code = j.code ?? null;
-        msg = j.msg || '';
-      } catch {}
-      out.push({ case: label, status: res.status, code, msg, body: text.slice(0, 200) });
-    } catch (e) {
-      out.push({ case: label, error: String(e) });
-    }
-  }
-  return { account: account.name, lessonId, results: out };
-}
-
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
@@ -855,14 +808,6 @@ export default {
 
 
 
-    if (url.pathname === '/api/source-probe' && request.method === 'POST') {
-      let body = {};
-      try {
-        body = await request.json();
-      } catch {}
-      const result = await sourceProbe(env, body.lessonId || '', body.account || '');
-      return json(result);
-    }
 
 
     if (url.pathname === '/api/qr' && request.method === 'POST') {
