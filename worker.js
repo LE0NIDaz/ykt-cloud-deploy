@@ -386,6 +386,29 @@ async function signAllWithQr(env, qrContent) {
 
 
 
+
+async function pptItemProbe(env, lessonId, presentationId, accountName) {
+  const accounts = await readAccounts(env);
+  const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
+  if (!account) return { error: '没有账号' };
+  const host = account.domain || DEFAULT_DOMAIN;
+  const h = headers(account.cookie, host);
+  const r = await fetch(
+    `https://${host}/api/v3/classroom-report/student/ppt?lesson_id=${encodeURIComponent(lessonId)}&presentationId=${encodeURIComponent(presentationId)}`,
+    { headers: h },
+  );
+  const j = await r.json().catch(() => ({}));
+  const data = j.data || {};
+  const slides = data.slideList || [];
+  const out = { status: r.status, code: j.code, slideCount: slides.length, problems: [] };
+  for (const s of slides) {
+    if (s && s.problem) {
+      out.problems.push({ index: s.index, problem: s.problem });
+    }
+  }
+  return out;
+}
+
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
@@ -627,6 +650,12 @@ export default {
     const token = request.headers.get('X-Token') || '';
     if (!env.YKT_TOKEN || token !== env.YKT_TOKEN) {
       return json({ ok: false, error: '口令错误' }, 401);
+    }
+
+    if (url.pathname === '/api/ppt-item-probe' && request.method === 'POST') {
+      let body = {};
+      try { body = await request.json(); } catch {}
+      return json(await pptItemProbe(env, body.lessonId || '', body.presentationId || '', body.account || ''));
     }
 
     if (url.pathname === '/api/status') {
