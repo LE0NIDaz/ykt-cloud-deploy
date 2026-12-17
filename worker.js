@@ -389,120 +389,10 @@ async function signAllWithQr(env, qrContent) {
 
 
 
-// 临时探测：给别的站点（荷塘/黄河/标准）用，看接口是否同一套。
-async function otherProbe(env, accountName, lessonId, qrContent, inviteCode) {
-  const accounts = await readAccounts(env);
-  const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
-  if (!account) return { error: '没有账号' };
-  const host = account.domain || DEFAULT_DOMAIN;
-  const out = { account: account.name, host, steps: [] };
-  const listing = await lessonsOn(host, account);
-  out.onLesson = { error: listing.error, lessons: (listing.lessons || []).slice(0, 5) };
-  if (!lessonId) lessonId = (listing.lessons && listing.lessons[0] && listing.lessons[0].lessonId) || '';
-  out.lessonId = lessonId;
-  if (!lessonId) return out;
-
-  const post = async (path, body, extra) => {
-    const res = await fetch(`https://${host}${path}`, {
-      method: 'POST',
-      headers: { ...headers(account.cookie, host), ...(extra || {}) },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    let code = null;
-    let msg = '';
-    try { const j = JSON.parse(text); code = j.code ?? null; msg = j.msg || ''; } catch {}
-    return { status: res.status, code, msg, body: text.slice(0, 200) };
-  };
-
-  for (const [label, path, body, extra] of [
-    ['checkin s91+join', '/api/v3/lesson/checkin', { source: 91, lessonId, joinIfNotIn: true }],
-    ['checkin s5', '/api/v3/lesson/checkin', { source: 5, lessonId }],
-    ['checkin s1', '/api/v3/lesson/checkin', { source: 1, lessonId }],
-  ]) {
-    try { out.steps.push({ label, ...(await post(path, body, extra)) }); }
-    catch (e) { out.steps.push({ label, error: String(e) }); }
-  }
-  if (inviteCode) {
-    for (const [label, path, body] of [
-      ['notkn/checkin invite(5位)', '/api/v3/lesson/notkn/checkin', { source: 14, inviteCode }],
-      ['web_check_in invite', '/api/lesson/web_check_in', { invite_code: inviteCode, source: 14 }],
-      ['web_check_in invite+lesson', '/api/lesson/web_check_in', { invite_code: inviteCode, source: 14, lessonId }],
-    ]) {
-      try {
-        const extra = { 'X-CSRFToken': csrfFromCookie(account.cookie || ''), Referer: `https://${host}/`, Origin: `https://${host}` };
-        out.steps.push({ label, ...(await post(path, body, extra)) });
-      } catch (e) { out.steps.push({ label, error: String(e) }); }
-    }
-  }
-  if (qrContent) {
-    try { out.steps.push({ label: 'app/scan', ...(await post('/api/v3/app/scan', { url: qrContent })) }); }
-    catch (e) { out.steps.push({ label: 'app/scan', error: String(e) }); }
-    try { out.steps.push({ label: 'qr-code/verify', ...(await post('/api/v3/app/qr-code/verify', { qrContent, qrTime: Date.now() }, { 'X-App-Flow': 'v3' })) }); }
-    catch (e) { out.steps.push({ label: 'qr-code/verify', error: String(e) }); }
-  }
-  return out;
-}
 
 
-// 临时：教师视角探测“当前动态二维码”相关接口（GET/POST 各试一次）。
-async function qrProbe(env, accountName, lessonId) {
-  const accounts = await readAccounts(env);
-  const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
-  if (!account) return { error: '没有账号' };
-  const host = account.domain || DEFAULT_DOMAIN;
-  const out = { account: account.name, lessonId, steps: [] };
-  const paths = [
-    '/api/v3/lesson/checkin/dynamic-qr-code/current',
-    '/api/v3/lesson/checkin/dynamic-qr-code',
-    '/api/v3/lesson/checkin/dynamic-qr',
-    '/api/v3/lesson/checkin/dynamic',
-    '/api/v3/lesson/checkin/current',
-    '/api/v3/lesson/checkin/latest',
-    '/api/v3/lesson/checkin/active',
-  ];
-  for (const path of paths) {
-    for (const method of ['GET', 'POST']) {
-      const url = `https://${host}${path}?lessonId=${encodeURIComponent(lessonId || '')}`;
-      try {
-        const res = await fetch(url, {
-          method,
-          headers: { ...headers(account.cookie, host), ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}) },
-          body: method === 'POST' ? JSON.stringify({ lessonId }) : undefined,
-        });
-        const text = await res.text();
-        out.steps.push({ path, method, status: res.status, body: text.slice(0, 160) });
-      } catch (e) {
-        out.steps.push({ path, method, error: String(e) });
-      }
-    }
-  }
-  return out;
-}
 
 
-// 临时：按教师桌面端真实接口探测动态二维码。
-async function teacherQrProbe(env, accountName, lessonId, classroomId) {
-  const accounts = await readAccounts(env);
-  const account = accountName ? accounts.find((a) => a.name === accountName) || accounts[0] : accounts[0];
-  if (!account) return { error: '没有账号' };
-  const host = account.domain || DEFAULT_DOMAIN;
-  const out = { account: account.name, host, results: [] };
-  const get = async (label, path) => {
-    try {
-      const res = await fetch(`https://${host}${path}`, { headers: headers(account.cookie, host) });
-      const text = await res.text();
-      out.results.push({ label, status: res.status, body: text.slice(0, 400) });
-    } catch (e) {
-      out.results.push({ label, error: String(e) });
-    }
-  };
-  await get('lesson basic-info', `/api/v3/lesson/basic-info?lesson_id=${encodeURIComponent(lessonId)}`);
-  await get('classroom basic-info', `/api/v3/classroom/basic-info?classroom_id=${encodeURIComponent(classroomId)}`);
-  await get('fetch-dynamic-invitation', '/api/v3/lesson/fetch-dynamic-invitation?v=2');
-  await get('get-invitation', '/api/v3/lesson/get-invitation');
-  return out;
-}
 
 async function record(env, detail) {
   const raw = await env.YKT_KV.get('events');
@@ -758,23 +648,8 @@ export default {
     }
 
 
-    if (url.pathname === '/api/other-probe' && request.method === 'POST') {
-      let body = {};
-      try { body = await request.json(); } catch {}
-      return json(await otherProbe(env, body.account || '', body.lessonId || '', body.qrContent || '', body.inviteCode || ''));
-    }
 
-    if (url.pathname === '/api/qr-probe' && request.method === 'POST') {
-      let body = {};
-      try { body = await request.json(); } catch {}
-      return json(await qrProbe(env, body.account || '', body.lessonId || ''));
-    }
 
-    if (url.pathname === '/api/teacher-qr-probe' && request.method === 'POST') {
-      let body = {};
-      try { body = await request.json(); } catch {}
-      return json(await teacherQrProbe(env, body.account || '', body.lessonId || '', body.classroomId || ''));
-    }
 
     if (url.pathname === '/api/status') {
       const accounts = await readAccounts(env);
@@ -790,7 +665,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v6-schedule',
+        build: 'v7-source91-fallback',
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
         window: settings.window,
