@@ -416,7 +416,7 @@ async function otherProbe(env, accountName, lessonId, qrContent, inviteCode) {
   };
 
   for (const [label, path, body, extra] of [
-    ['checkin s21+join', '/api/v3/lesson/checkin', { source: 21, lessonId, joinIfNotIn: true }],
+    ['checkin s91+join', '/api/v3/lesson/checkin', { source: 91, lessonId, joinIfNotIn: true }],
     ['checkin s5', '/api/v3/lesson/checkin', { source: 5, lessonId }],
     ['checkin s1', '/api/v3/lesson/checkin', { source: 1, lessonId }],
   ]) {
@@ -591,7 +591,7 @@ async function doCheckin(account, lessonId, ticket) {
     method: 'POST',
     headers: headers(account.cookie, host),
     body: JSON.stringify({
-      source: 21,
+      source: 91,
       lessonId,
       joinIfNotIn: true,
       ...(ticket ? { ticket } : {}),
