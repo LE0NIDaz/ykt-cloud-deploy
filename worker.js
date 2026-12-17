@@ -587,21 +587,31 @@ async function activeLessons(account) {
 
 async function doCheckin(account, lessonId, ticket) {
   const host = account.domain || CANDIDATE_DOMAINS[0];
-  const res = await fetch(`https://${host}/api/v3/lesson/checkin`, {
+  const post = (source) => fetch(`https://${host}/api/v3/lesson/checkin`, {
     method: 'POST',
     headers: headers(account.cookie, host),
     body: JSON.stringify({
-      source: 91,
+      source,
       lessonId,
       joinIfNotIn: true,
       ...(ticket ? { ticket } : {}),
     }),
   });
+  // 先用 21（来源显示正常）；动态码课堂 50070 时退回 91（免扫码，来源显示为空）
+  let res = await post(21);
   let data = {};
   try {
     data = await res.json();
   } catch {
     data = {};
+  }
+  if (data.code === 50070 && !ticket) {
+    res = await post(91);
+    try {
+      data = await res.json();
+    } catch {
+      data = {};
+    }
   }
   const token = (data.data && data.data.lessonToken) || '';
   const body = JSON.stringify(data).slice(0, 300);
