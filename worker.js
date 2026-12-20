@@ -639,6 +639,68 @@ async function pollAll(env) {
 
 // ---------------------------------------------------------------- 路由
 
+// ---- 加速轮询：Durable Object 闹钟 ----
+// 有「签到时间表」时，只在每个任务命中窗口内（time±lead/lag）每 10 秒轮询一次；
+// 没配时间表时在时段内 15 秒一次；窗口外/非 auto 退回 60 秒。
+export class FastPoll {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+  }
+
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/kick') {
+      await this.ensureAlarm();
+      return new Response('ok');
+    }
+    if (path === '/status') {
+      const lastPoll = (await this.state.storage.get('lastPoll')) || 0;
+      const alarm = await this.state.storage.getAlarm();
+      return new Response(JSON.stringify({ lastPoll, alarm }), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('not found', { status: 404 });
+  }
+
+  async ensureAlarm() {
+    const cur = await this.state.storage.getAlarm();
+    if (cur === null) await this.state.storage.setAlarm(Date.now() + 500);
+  }
+
+  async alarm() {
+    try {
+      await pollAll(this.env);
+    } catch (e) {
+      console.log('fast poll error', String(e));
+    }
+    const settings = await readSettings(this.env);
+    const now = Date.now();
+    let delay = 60000;
+    if (settings.mode === 'auto' && inWindow(settings)) {
+      if (Array.isArray(settings.tasks) && settings.tasks.length) {
+        const task = activeTask(settings, now);
+        delay = task && !task.__none ? 10000 : 60000;
+      } else {
+        delay = 15000;
+      }
+    }
+    await this.state.storage.put('lastPoll', now);
+    await this.state.storage.setAlarm(Date.now() + delay);
+  }
+}
+
+async function kickFast(env) {
+  if (!env || !env.FAST_POLL) return;
+  try {
+    const stub = env.FAST_POLL.get(env.FAST_POLL.idFromName('global'));
+    await stub.fetch('https://fast.kick/kick');
+  } catch (e) {
+    console.log('kickFast error', String(e));
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -660,12 +722,23 @@ export default {
         events = [];
       }
       const settings = await readSettings(env);
+      let fast = null;
+      if (env.FAST_POLL) {
+        try {
+          const stub = env.FAST_POLL.get(env.FAST_POLL.idFromName('global'));
+          const res = await stub.fetch('https://fast.kick/status');
+          fast = await res.json();
+        } catch (e) {
+          fast = { error: String(e) };
+        }
+      }
       return json({
         ok: true,
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v7-source91-fallback',
+        build: 'v8-fast-poll',
+        fast,
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
         window: settings.window,
@@ -799,6 +872,7 @@ export default {
         settings.accounts[body.account.name] = body.account.enabled !== false;
       }
       await writeSettings(env, settings);
+      await kickFast(env);
       await record(
         env,
         `设置已更新：模式=${{ auto: '自动检测', qr: '扫码同步', off: '已关闭' }[settings.mode]}` +
@@ -854,6 +928,14 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(pollAll(env));
+    ctx.waitUntil(
+      (async () => {
+        if (env.FAST_POLL) {
+          await kickFast(env);
+          return;
+        }
+        await pollAll(env);
+      })(),
+    );
   },
 };
