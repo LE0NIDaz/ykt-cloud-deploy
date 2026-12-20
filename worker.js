@@ -681,7 +681,7 @@ export class FastPoll {
     if (settings.mode === 'auto' && inWindow(settings)) {
       if (Array.isArray(settings.tasks) && settings.tasks.length) {
         const task = activeTask(settings, now);
-        delay = task && !task.__none ? 10000 : 60000;
+        delay = task && !task.__none ? 2000 : 60000;
       } else {
         delay = 15000;
       }
@@ -737,7 +737,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v8-fast-poll',
+        build: 'v9-fast-2s',
         fast,
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
