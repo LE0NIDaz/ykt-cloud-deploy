@@ -2,13 +2,22 @@ name = "ykt-cloud"
 main = "worker.js"
 compatibility_date = "2025-01-01"
 
-# 每分钟检查一次（免费额度足够）
+# 每分钟检查一次（兜底；有 Durable Object 时只负责唤醒闹钟）
 [triggers]
 crons = ["* * * * *"]
 
 # KV：存账号和签到记录。部署时 Cloudflare 会让你创建或选择。
 [[kv_namespaces]]
 binding = "YKT_KV"
+
+# 加速轮询：Durable Object 闹钟
+[[durable_objects.bindings]]
+name = "FAST_POLL"
+class_name = "FastPoll"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["FastPoll"]
 
 # TOKEN 用 Secret 设置，不要写在这里：
 #   Settings → Variables and Secrets → 添加 Secret，名称 TOKEN
