@@ -313,77 +313,73 @@ async function verifyQrTicket(account, qrContent) {
 async function signAllWithQr(env, qrContent) {
   const settings = await readSettings(env);
   const accounts = await readAccounts(env);
-  const results = [];
 
-  for (const account of accounts) {
-    if (settings.accounts[account.name] === false) {
-      results.push({ name: account.name, ok: false, detail: '已关闭该账号' });
-      continue;
-    }
-    try {
-      if (isDynamicQrUrl(qrContent)) {
-        const direct = await fetchDynamicQrUrl(account, qrContent);
-        if (direct.ok) {
-          results.push({
+  // 账号之间并发：每个账号用自己的会话；单个账号失败不影响其它账号。
+  const results = await Promise.all(
+    accounts.map(async (account) => {
+      if (settings.accounts[account.name] === false) {
+        return { name: account.name, ok: false, detail: '已关闭该账号' };
+      }
+      try {
+        if (isDynamicQrUrl(qrContent)) {
+          const direct = await fetchDynamicQrUrl(account, qrContent);
+          if (direct.ok) {
+            return {
+              name: account.name,
+              ok: true,
+              detail: `直接打卡成功（HTTP ${direct.status}）`,
+            };
+          }
+          return {
             name: account.name,
-            ok: true,
-            detail: `直接打卡成功（HTTP ${direct.status}）`,
-          });
-          continue;
+            ok: false,
+            detail: `直连失败：HTTP ${direct.status} code=${direct.code} ${direct.msg} ${direct.body}`.slice(0, 200),
+          };
         }
-        results.push({
-          name: account.name,
-          ok: false,
-          detail: `直连失败：HTTP ${direct.status} code=${direct.code} ${direct.msg} ${direct.body}`.slice(0, 200),
-        });
-        continue;
-      }
-      let scanned = await scanLessonByQr(account, qrContent);
-      if (!scanned.ok) {
-        // 签到码可能解析不出课堂号：改用"正在上课"的第一节
-        const listing = await lessonsOn(account.domain || DEFAULT_DOMAIN, account);
-        const first = listing.lessons && listing.lessons[0];
-        if (first && first.lessonId) {
-          scanned = { ok: true, lessonId: first.lessonId, code: 0, msg: '用当前课堂兜底' };
+        let scanned = await scanLessonByQr(account, qrContent);
+        if (!scanned.ok) {
+          // 签到码可能解析不出课堂号：改用"正在上课"的第一节
+          const listing = await lessonsOn(account.domain || DEFAULT_DOMAIN, account);
+          const first = listing.lessons && listing.lessons[0];
+          if (first && first.lessonId) {
+            scanned = { ok: true, lessonId: first.lessonId, code: 0, msg: '用当前课堂兜底' };
+          }
         }
-      }
-      if (!scanned.ok) {
-        results.push({
+        if (!scanned.ok) {
+          return {
+            name: account.name,
+            ok: false,
+            detail: `解析二维码失败：code=${scanned.code} ${scanned.msg}`,
+          };
+        }
+        const verified = await verifyQrTicket(account, qrContent);
+        if (!verified.ok) {
+          return {
+            name: account.name,
+            ok: false,
+            detail: `换票失败：code=${verified.code} ${verified.msg}`,
+          };
+        }
+        const result = await doCheckin(
+          { ...account, bearer: account.bearer },
+          scanned.lessonId,
+          verified.ticket,
+        );
+        return {
           name: account.name,
-          ok: false,
-          detail: `解析二维码失败：code=${scanned.code} ${scanned.msg}`,
-        });
-        continue;
+          ok: result.ok,
+          detail: result.ok ? `已签到 课堂 ${scanned.lessonId}` : result.detail,
+        };
+      } catch (e) {
+        return { name: account.name, ok: false, detail: String(e) };
       }
-      const verified = await verifyQrTicket(account, qrContent);
-      if (!verified.ok) {
-        results.push({
-          name: account.name,
-          ok: false,
-          detail: `换票失败：code=${verified.code} ${verified.msg}`,
-        });
-        continue;
-      }
-      const result = await doCheckin(
-        { ...account, bearer: account.bearer },
-        scanned.lessonId,
-        verified.ticket,
-      );
-      results.push({
-        name: account.name,
-        ok: result.ok,
-        detail: result.ok ? `已签到 课堂 ${scanned.lessonId}` : result.detail,
-      });
-    } catch (e) {
-      results.push({ name: account.name, ok: false, detail: String(e) });
-    }
-  }
+    }),
+  );
 
   const summary = results.map((r) => `${r.name}: ${r.ok ? '成功' : r.detail}`).join('；');
   await record(env, `二维码签到：${summary}`.slice(0, 180));
   return results;
 }
-
 
 
 
@@ -411,6 +407,29 @@ async function record(env, detail) {
   }
   events.unshift({ time: new Date().toISOString(), detail });
   await env.YKT_KV.put('events', JSON.stringify(events.slice(0, 20)));
+}
+
+async function recordMany(env, details) {
+  const list = (details || []).filter(Boolean);
+  if (!list.length) return;
+  const raw = await env.YKT_KV.get('events');
+  let events = [];
+  try {
+    events = raw ? JSON.parse(raw) : [];
+  } catch {
+    events = [];
+  }
+  let changed = false;
+  for (const detail of list) {
+    const top = events[0];
+    if (top && top.detail === detail) {
+      const age = Date.now() - Date.parse(top.time || 0);
+      if (Number.isFinite(age) && age < 30 * 60 * 1000) continue;
+    }
+    events.unshift({ time: new Date().toISOString(), detail });
+    changed = true;
+  }
+  if (changed) await env.YKT_KV.put('events', JSON.stringify(events.slice(0, 20)));
 }
 
 // ---------------------------------------------------------------- 雨课堂
@@ -553,6 +572,7 @@ async function pollAll(env) {
   const accounts = await readAccounts(env);
   let signedCount = 0;
   const failures = [];
+  const events = [];
   const nowMs = Date.now();
 
   const task = activeTask(settings, nowMs);
@@ -563,72 +583,82 @@ async function pollAll(env) {
     ? new Set(task.courseIds.map(String))
     : null;
 
-  for (const account of accounts) {
-    if (settings.accounts[account.name] === false) continue;
-    const { lessons, error } = await activeLessons(account);
-    if (error) {
-      failures.push(`${account.name}: ${error}`);
-      continue;
-    }
-    if (!lessons.length) continue;
-
-    const signed = await signedSet(env, account.name);
-    const skipped = await skippedSet(env, account.name);
-    const signedBefore = signed.size;
-    const skippedBefore = skipped.size;
-    for (const lesson of lessons) {
-      const lessonId = String(lesson.lessonId || lesson.id || '');
-      if (!lessonId || signed.has(lessonId)) continue;
-      if (wantedCourseIds) {
-        const courseId = String(lesson.courseId || lesson.classroomId || '');
-        if (!wantedCourseIds.has(courseId)) continue;
+  // 账号之间并发：每个账号用自己名字命名的 KV key（signed:/skipped:/pending:），互不干扰。
+  const accountResults = await Promise.all(
+    accounts.map(async (account) => {
+      const accountEvents = [];
+      let accountSigned = 0;
+      if (settings.accounts[account.name] === false) return { accountSigned, accountEvents };
+      const { lessons, error } = await activeLessons(account);
+      if (error) {
+        failures.push(`${account.name}: ${error}`);
+        return { accountSigned, accountEvents };
       }
+      if (!lessons.length) return { accountSigned, accountEvents };
 
-      // 延时：先记下"第一次发现"的时间，等够 delaySeconds 再签
-      if (settings.delaySeconds > 0) {
-        const pendingKey = `pending:${account.name}:${lessonId}`;
-        const firstSeen = Number(await env.YKT_KV.get(pendingKey)) || 0;
-        if (!firstSeen) {
-          await env.YKT_KV.put(pendingKey, String(nowMs), { expirationTtl: 7200 });
-          await record(
-            env,
-            `${account.name} 发现课堂 ${lesson.courseName || lessonId}，${settings.delaySeconds} 秒后签到`,
+      const signed = await signedSet(env, account.name);
+      const skipped = await skippedSet(env, account.name);
+      const signedBefore = signed.size;
+      const skippedBefore = skipped.size;
+      for (const lesson of lessons) {
+        const lessonId = String(lesson.lessonId || lesson.id || '');
+        if (!lessonId || signed.has(lessonId)) continue;
+        if (wantedCourseIds) {
+          const courseId = String(lesson.courseId || lesson.classroomId || '');
+          if (!wantedCourseIds.has(courseId)) continue;
+        }
+
+        // 延时：先记下"第一次发现"的时间，等够 delaySeconds 再签
+        if (settings.delaySeconds > 0) {
+          const pendingKey = `pending:${account.name}:${lessonId}`;
+          const firstSeen = Number(await env.YKT_KV.get(pendingKey)) || 0;
+          if (!firstSeen) {
+            await env.YKT_KV.put(pendingKey, String(nowMs), { expirationTtl: 7200 });
+            accountEvents.push(
+              `${account.name} 发现课堂 ${lesson.courseName || lessonId}，${settings.delaySeconds} 秒后签到`,
+            );
+            continue;
+          }
+          if (nowMs - firstSeen < settings.delaySeconds * 1000) continue;
+        }
+
+        if (skipped.has(lessonId)) continue;
+
+        console.log(`[poll] account=${account.name} lesson=${lessonId} host=${account.domain || '?'} 尝试签到`);
+        const result = await doCheckin(account, lessonId);
+        if (settings.delaySeconds > 0) {
+          await env.YKT_KV.delete(`pending:${account.name}:${lessonId}`);
+        }
+        if (result.code === 50070) {
+          // 动态二维码签到：服务端拿不到码，重试没有意义
+          skipped.add(lessonId);
+          accountEvents.push(
+            `${account.name} ${lesson.courseName || lessonId} 需要扫码签到，服务器无法自动完成`,
           );
           continue;
         }
-        if (nowMs - firstSeen < settings.delaySeconds * 1000) continue;
+        if (result.ok) {
+          signed.add(lessonId);
+          accountSigned += 1;
+          accountEvents.push(`${account.name} 已签到 ${lesson.courseName || lessonId}`);
+        } else {
+          failures.push(`${account.name} 签到失败: ${result.detail}`);
+        }
       }
+      // KV 免费额度每天只有 1000 次写：没变化就不写
+      if (signed.size !== signedBefore) await saveSigned(env, account.name, signed);
+      if (skipped.size !== skippedBefore) await saveSkipped(env, account.name, skipped);
+      return { accountSigned, accountEvents };
+    }),
+  );
 
-      if (skipped.has(lessonId)) continue;
-
-      console.log(`[poll] account=${account.name} lesson=${lessonId} host=${account.domain || '?'} 尝试签到`);
-      const result = await doCheckin(account, lessonId);
-      if (settings.delaySeconds > 0) {
-        await env.YKT_KV.delete(`pending:${account.name}:${lessonId}`);
-      }
-      if (result.code === 50070) {
-        // 动态二维码签到：服务端拿不到码，重试没有意义
-        skipped.add(lessonId);
-        await record(
-          env,
-          `${account.name} ${lesson.courseName || lessonId} 需要扫码签到，服务器无法自动完成`,
-        );
-        continue;
-      }
-      if (result.ok) {
-        signed.add(lessonId);
-        signedCount += 1;
-        await record(env, `${account.name} 已签到 ${lesson.courseName || lessonId}`);
-      } else {
-        failures.push(`${account.name} 签到失败: ${result.detail}`);
-      }
-    }
-    // KV 免费额度每天只有 1000 次写：没变化就不写
-    if (signed.size !== signedBefore) await saveSigned(env, account.name, signed);
-    if (skipped.size !== skippedBefore) await saveSkipped(env, account.name, skipped);
+  for (const r of accountResults) {
+    signedCount += r.accountSigned;
+    events.push(...r.accountEvents);
   }
-
-  if (failures.length) await record(env, failures.slice(0, 3).join('；'));
+  if (failures.length) events.push(failures.slice(0, 3).join('；'));
+  // 并发期间先把事件收齐，最后一次性写入，避免 KV 读改写互相覆盖。
+  if (events.length) await recordMany(env, events);
   // 探测到正确站点后回写，避免每次轮询都重新试一遍
   if (accounts.some((a) => a.discovered)) {
     await writeAccounts(env, accounts);
@@ -636,7 +666,6 @@ async function pollAll(env) {
   }
   return { signedCount, failures };
 }
-
 // ---------------------------------------------------------------- 路由
 
 // ---- 加速轮询：Durable Object 闹钟 ----
@@ -737,7 +766,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v9-fast-2s',
+        build: 'v10-concurrent',
         fast,
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
@@ -870,6 +899,12 @@ export default {
       }
       if (body.account && body.account.name) {
         settings.accounts[body.account.name] = body.account.enabled !== false;
+      }
+      // 客户端“保存”按钮一次性提交多个账号开关
+      if (body.accounts && typeof body.accounts === 'object' && !Array.isArray(body.accounts)) {
+        for (const [name, enabled] of Object.entries(body.accounts)) {
+          settings.accounts[name] = enabled !== false;
+        }
       }
       await writeSettings(env, settings);
       await kickFast(env);
