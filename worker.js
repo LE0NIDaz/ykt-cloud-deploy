@@ -217,6 +217,45 @@ function inWindow(settings) {
   return minutes >= start || minutes < end;
 }
 
+/// 下一次“开始检查”的时间戳（ms）。有签到时间表时按每条任务的 time-lead 算；
+/// 没时间表但有签到时段时按时段开始算；全天且无时间表返回 null。
+function nextWindowAt(settings, nowMs) {
+  const tzOffset = Number(settings.window && settings.window.tzOffset) || 8;
+  const tzMs = tzOffset * 3600 * 1000;
+  const localMidnight = Math.floor((nowMs + tzMs) / 86400000) * 86400000 - tzMs;
+  const tasks = Array.isArray(settings.tasks) ? settings.tasks : [];
+  if (tasks.length) {
+    const starts = [];
+    for (const task of tasks) {
+      if (!task || task.enabled === false || !task.time) continue;
+      const lead = Math.max(0, Number(task.leadMinutes ?? 5));
+      const startMin = minutesOfDay(task.time) - lead;
+      const weekdays = Array.isArray(task.weekdays) && task.weekdays.length
+        ? task.weekdays.map(Number)
+        : [1, 2, 3, 4, 5, 6, 7];
+      for (let d = 0; d <= 8; d++) {
+        const at = localMidnight + d * 86400000 + startMin * 60000;
+        if (at <= nowMs) continue;
+        const day = new Date(at + tzMs).getUTCDay() || 7;
+        if (weekdays.includes(day)) {
+          starts.push(at);
+          break;
+        }
+      }
+    }
+    return starts.length ? Math.min(...starts) : null;
+  }
+  const w = settings.window;
+  if (w && w.enabled) {
+    const startMin = minutesOfDay(w.start);
+    for (let d = 0; d <= 1; d++) {
+      const at = localMidnight + d * 86400000 + startMin * 60000;
+      if (at > nowMs) return at;
+    }
+  }
+  return null;
+}
+
 function taskMatches(task, nowUtcMs, tzOffset = 8) {
   const now = new Date(nowUtcMs + tzOffset * 3600 * 1000);
   const weekday = now.getUTCDay() === 0 ? 7 : now.getUTCDay(); // 1=周一 … 7=周日
@@ -618,7 +657,6 @@ async function pollAll(env) {
   if (settings.mode !== 'auto') return { signedCount: 0, failures: [], paused: true };
   if (!inWindow(settings)) return { signedCount: 0, failures: [], outsideWindow: true };
 
-  const accounts = await readAccounts(env);
   let signedCount = 0;
   const failures = [];
   const events = [];
@@ -628,6 +666,7 @@ async function pollAll(env) {
   if (task && task.__none) {
     return { signedCount: 0, failures: [], outsideSchedule: true };
   }
+  const accounts = await readAccounts(env);
   const wantedCourseIds = task && Array.isArray(task.courseIds) && task.courseIds.length
     ? new Set(task.courseIds.map(String))
     : null;
@@ -739,7 +778,11 @@ export class FastPoll {
   async fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === '/kick') {
-      await this.ensureAlarm();
+      await this.ensureAlarm(false);
+      return new Response('ok');
+    }
+    if (path === '/wake') {
+      await this.ensureAlarm(true);
       return new Response('ok');
     }
     if (path === '/status') {
@@ -752,9 +795,10 @@ export class FastPoll {
     return new Response('not found', { status: 404 });
   }
 
-  async ensureAlarm() {
+  async ensureAlarm(force = false) {
     const cur = await this.state.storage.getAlarm();
-    if (cur === null) await this.state.storage.setAlarm(Date.now() + 500);
+    const soon = Date.now() + 500;
+    if (cur === null || (force && cur > soon + 5000)) await this.state.storage.setAlarm(soon);
   }
 
   async alarm() {
@@ -791,8 +835,10 @@ export class FastPoll {
           // 本轮已经签上：后面 10 分钟内降到 15 秒，减少持续请求。
           if (lastSigned && now - lastSigned < 10 * 60 * 1000) delay = Math.max(delay, 15000);
         } else {
+          // 不在任务窗口内：直接睡到下一个窗口开始，不再每分钟醒一次。
           streak = 0;
-          delay = 60000;
+          const next = nextWindowAt(settings, now);
+          delay = next ? Math.max(1000, next - now + 200) : 60000;
         }
       } else {
         streak = 0;
@@ -800,6 +846,14 @@ export class FastPoll {
       }
     } else {
       streak = 0;
+      if (settings.mode === 'auto') {
+        // 不在“只在指定时段签到”的时段内：直接睡到下一个时段开始。
+        const next = nextWindowAt(settings, now);
+        delay = next ? Math.max(1000, next - now + 200) : 60000;
+      } else {
+        // 关闭/仅扫码模式：没有定时任务，睡 10 分钟；设置变化会 /wake 唤醒。
+        delay = 600000;
+      }
     }
     await this.state.storage.put('failStreak', streak);
     await this.state.storage.put('lastPoll', now);
@@ -807,11 +861,11 @@ export class FastPoll {
   }
 }
 
-async function kickFast(env) {
+async function kickFast(env, force = false) {
   if (!env || !env.FAST_POLL) return;
   try {
     const stub = env.FAST_POLL.get(env.FAST_POLL.idFromName('global'));
-    await stub.fetch('https://fast.kick/kick');
+    await stub.fetch(force ? 'https://fast.kick/wake' : 'https://fast.kick/kick');
   } catch (e) {
     console.log('kickFast error', String(e));
   }
@@ -853,7 +907,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v12-cookie',
+        build: 'v13-quiet-off',
         fast,
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
@@ -994,7 +1048,7 @@ export default {
         }
       }
       await writeSettings(env, settings);
-      await kickFast(env);
+      await kickFast(env, true);
       await record(
         env,
         `设置已更新：模式=${{ auto: '自动检测', qr: '扫码同步', off: '已关闭' }[settings.mode]}` +
