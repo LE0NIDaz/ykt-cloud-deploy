@@ -506,21 +506,20 @@ async function doCheckin(account, lessonId, ticket) {
       ...(ticket ? { ticket } : {}),
     }),
   });
-  // 先用 21（来源显示正常）；动态码课堂 50070 时退回 91（免扫码，来源显示为空）
-  let res = await post(21);
+  // 先用 21（来源显示正常）；动态码课堂 50070 时依次退回 91、92（免扫码）。
+  const sources = ticket ? [21] : [21, 91, 92];
+  let res = null;
   let data = {};
-  try {
-    data = await res.json();
-  } catch {
-    data = {};
-  }
-  if (data.code === 50070 && !ticket) {
-    res = await post(91);
+  for (const source of sources) {
+    res = await post(source);
     try {
       data = await res.json();
     } catch {
       data = {};
     }
+    const token = (data.data && data.data.lessonToken) || '';
+    if (res.ok && data.code === 0 && token) break;
+    if (data.code !== 50070) break;
   }
   const token = (data.data && data.data.lessonToken) || '';
   const body = JSON.stringify(data).slice(0, 300);
@@ -699,22 +698,50 @@ export class FastPoll {
   }
 
   async alarm() {
+    let result = null;
     try {
-      await pollAll(this.env);
+      result = await pollAll(this.env);
     } catch (e) {
       console.log('fast poll error', String(e));
+      result = { failures: [String(e)] };
     }
     const settings = await readSettings(this.env);
     const now = Date.now();
+    const failStreak = Number((await this.state.storage.get('failStreak')) || 0);
+    let lastSigned = Number((await this.state.storage.get('lastSigned')) || 0);
     let delay = 60000;
+    let streak = failStreak;
     if (settings.mode === 'auto' && inWindow(settings)) {
       if (Array.isArray(settings.tasks) && settings.tasks.length) {
         const task = activeTask(settings, now);
-        delay = task && !task.__none ? 2000 : 60000;
+        if (task && !task.__none) {
+          const failures = result && Array.isArray(result.failures) ? result.failures : [];
+          if (failures.length) {
+            // 连续失败（大概率是登录态失效/接口限流）时指数退避，别把账号打废。
+            streak = Math.min(streak + 1, 5);
+            delay = Math.min(60000, 2000 * Math.pow(2, streak));
+          } else {
+            streak = 0;
+            delay = 2000;
+          }
+          if (result && result.signedCount > 0) {
+            lastSigned = now;
+            await this.state.storage.put('lastSigned', lastSigned);
+          }
+          // 本轮已经签上：后面 10 分钟内降到 15 秒，减少持续请求。
+          if (lastSigned && now - lastSigned < 10 * 60 * 1000) delay = Math.max(delay, 15000);
+        } else {
+          streak = 0;
+          delay = 60000;
+        }
       } else {
+        streak = 0;
         delay = 15000;
       }
+    } else {
+      streak = 0;
     }
+    await this.state.storage.put('failStreak', streak);
     await this.state.storage.put('lastPoll', now);
     await this.state.storage.setAlarm(Date.now() + delay);
   }
@@ -766,7 +793,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v10-concurrent',
+        build: 'v11-backoff',
         fast,
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
