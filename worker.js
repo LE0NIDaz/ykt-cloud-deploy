@@ -754,7 +754,10 @@ export class FastPoll {
 
   async ensureAlarm() {
     const cur = await this.state.storage.getAlarm();
-    if (cur === null) await this.state.storage.setAlarm(Date.now() + 500);
+    // v12 的正常间隔最长 60 秒；如果残留了更远的 alarm（比如旧版窗口睡眠留下的），拉回现在。
+    if (cur === null || cur > Date.now() + 5 * 60 * 1000) {
+      await this.state.storage.setAlarm(Date.now() + 500);
+    }
   }
 
   async alarm() {
