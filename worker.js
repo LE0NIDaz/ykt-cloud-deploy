@@ -590,7 +590,12 @@ async function pollAll(env) {
       if (settings.accounts[account.name] === false) return { accountSigned, accountEvents };
       const { lessons, error } = await activeLessons(account);
       if (error) {
-        failures.push(`${account.name}: ${error}`);
+        const authDead = /50000|UNAUTHENTICATED/i.test(String(error));
+        failures.push(
+          authDead
+            ? `${account.name}: 登录状态失效（50000），请在 App「云端签到」重新上传凭据`
+            : `${account.name}: ${error}`,
+        );
         return { accountSigned, accountEvents };
       }
       if (!lessons.length) return { accountSigned, accountEvents };
@@ -640,6 +645,8 @@ async function pollAll(env) {
           signed.add(lessonId);
           accountSigned += 1;
           accountEvents.push(`${account.name} 已签到 ${lesson.courseName || lessonId}`);
+        } else if (/50000|UNAUTHENTICATED/i.test(String(result.detail))) {
+          failures.push(`${account.name} 签到失败：登录状态失效（50000），请在 App「云端签到」重新上传凭据`);
         } else {
           failures.push(`${account.name} 签到失败: ${result.detail}`);
         }
