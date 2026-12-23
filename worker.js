@@ -434,10 +434,59 @@ async function recordMany(env, details) {
 
 // ---------------------------------------------------------------- 雨课堂
 
+/// 合并响应里的 Set-Cookie 到账号的 cookie 字符串（类似浏览器的 CookieJar）。
+/// 雨课堂会不定期刷新 sessionid / csrftoken，不接住新 Cookie 的话，旧会话过一段时间就 50000。
+function mergeSetCookies(cookieHeader, res) {
+  let list = [];
+  try {
+    if (res.headers && typeof res.headers.getSetCookie === 'function') list = res.headers.getSetCookie();
+    else {
+      const raw = res.headers && typeof res.headers.get === 'function' ? res.headers.get('set-cookie') : '';
+      if (raw) list = [raw];
+    }
+  } catch {
+    list = [];
+  }
+  if (!list || !list.length) return cookieHeader;
+  const jar = new Map();
+  for (const part of String(cookieHeader || '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) jar.set(part.slice(0, idx).trim(), part.slice(idx + 1).trim());
+  }
+  let changed = false;
+  for (const raw of list) {
+    const pieces = String(raw).split(';');
+    const nv = (pieces.shift() || '').trim();
+    const eq = nv.indexOf('=');
+    if (eq <= 0) continue;
+    const name = nv.slice(0, eq).trim();
+    const value = nv.slice(eq + 1).trim();
+    const attrs = pieces.join(';').toLowerCase();
+    const expired = /max-age\s*=\s*0/.test(attrs) || /expires\s*=\s*thu, 01 jan 1970/.test(attrs);
+    if (expired) {
+      if (jar.delete(name)) changed = true;
+    } else if (jar.get(name) !== value) {
+      jar.set(name, value);
+      changed = true;
+    }
+  }
+  if (!changed) return cookieHeader;
+  return Array.from(jar.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function absorbAccountCookies(account, res) {
+  const merged = mergeSetCookies(account.cookie, res);
+  if (merged !== account.cookie) {
+    account.cookie = merged;
+    account.cookieUpdated = true;
+  }
+}
+
 async function lessonsOn(host, account) {
   const res = await fetch(`https://${host}/api/v3/classroom/on-lesson`, {
     headers: headers(account.cookie, host),
   });
+  absorbAccountCookies(account, res);
   if (!res.ok) return { lessons: [], error: `HTTP ${res.status}` };
   let data;
   try {
@@ -512,6 +561,7 @@ async function doCheckin(account, lessonId, ticket) {
   let data = {};
   for (const source of sources) {
     res = await post(source);
+    absorbAccountCookies(account, res);
     try {
       data = await res.json();
     } catch {
@@ -666,9 +716,12 @@ async function pollAll(env) {
   // 并发期间先把事件收齐，最后一次性写入，避免 KV 读改写互相覆盖。
   if (events.length) await recordMany(env, events);
   // 探测到正确站点后回写，避免每次轮询都重新试一遍
-  if (accounts.some((a) => a.discovered)) {
+  if (accounts.some((a) => a.discovered || a.cookieUpdated)) {
     await writeAccounts(env, accounts);
-    for (const a of accounts) delete a.discovered;
+    for (const a of accounts) {
+      delete a.discovered;
+      delete a.cookieUpdated;
+    }
   }
   return { signedCount, failures };
 }
@@ -800,7 +853,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v11-backoff',
+        build: 'v12-cookie',
         fast,
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
