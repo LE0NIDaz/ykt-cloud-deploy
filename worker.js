@@ -971,6 +971,15 @@ function aaProblemGate(p, now) {
 
 
 /// 取这堂课可用的课件列表：student/detail 5xx 是这个接口的已知毛病，退回 lesson-info。
+function aaPresFromTimeline(timeline) {
+  if (!Array.isArray(timeline)) return null;
+  for (let i = timeline.length - 1; i >= 0; i--) {
+    const e = timeline[i];
+    if (e && e.type === 'slide' && e.pres) return String(e.pres);
+  }
+  return null;
+}
+
 async function aaLessonPresentationList(env, host, cookie, bearer, accountName, lessonId, uid) {
   const base = `https://${host}/api/v3/classroom-report/student`;
   const fetchJson = async (url, auth) => {
@@ -1039,8 +1048,11 @@ async function answerForLesson(env, cfg, cred, account, tried) {
   let presIds = presList.map((x) => x.id);
   const shownIds = presList.filter((x) => x.show).map((x) => x.id);
   if (shownIds.length) presIds = shownIds;
-  if (!presIds.length) return 0;
+  return answerPresentations(env, cfg, cred, account, tried, presIds);
+}
 
+async function answerPresentations(env, cfg, cred, account, tried, presIds) {
+  if (!presIds || !presIds.length) return 0;
   let submitted = 0;
   let prefetched = 0;
   let prefetchBudget = 3;
@@ -1215,6 +1227,67 @@ export class FastPoll {
     if (next !== (raw || '[]')) await this.state.storage.put('answerCreds', next);
   }
 
+  async ensureSockets(creds, accounts) {
+    if (!this._sockets) this._sockets = new Map();
+    if (!this._presentations) this._presentations = new Map();
+    const byName = new Map(accounts.map((a) => [a.name, a]));
+    for (const cred of creds) {
+      const acc = byName.get(cred.account);
+      if (!acc || !acc.cookie || !cred.lessonToken || !acc.uid) continue;
+      const key = cred.key;
+      const existing = this._sockets.get(key);
+      if (existing && (existing.readyState === 0 || existing.readyState === 1)) continue;
+      const host = cred.domain || acc.domain || DEFAULT_DOMAIN;
+      try {
+        // Cloudflare 支持用 fetch + Upgrade: websocket 做出站 WebSocket 客户端。
+        const resp = await fetch(`wss://${host}/wsapp/`, {
+          headers: {
+            Upgrade: 'websocket',
+            cookie: acc.cookie,
+            'user-agent': UA,
+            origin: `https://${host}`,
+          },
+        });
+        const ws = resp.webSocket;
+        if (!ws) continue;
+        ws.accept();
+        this._sockets.set(key, ws);
+        ws.addEventListener('message', (ev) => {
+          try {
+            let raw = ev.data;
+            if (typeof raw !== 'string') raw = new TextDecoder().decode(raw);
+            const data = JSON.parse(raw);
+            const op = data && data.op;
+            if (op === 'hello' || op === 'showpresentation' || op === 'slide' || op === 'slidenav') {
+              const pres =
+                data.presentation || data.pres || (data.slide && data.slide.pres) || aaPresFromTimeline(data.timeline);
+              if (pres) {
+                const s = String(pres);
+                if (this._presentations.get(key) !== s) {
+                  this._presentations.set(key, s);
+                  record(this.env, `WS 课件：${cred.account} ${cred.lessonName || cred.lessonId} → ${s}`).catch(() => {});
+                }
+              }
+            }
+          } catch {}
+        });
+        ws.addEventListener('close', () => {
+          if (this._sockets.get(key) === ws) this._sockets.delete(key);
+        });
+        ws.send(JSON.stringify({
+          op: 'hello',
+          userid: String(acc.uid),
+          role: 'student',
+          auth: cred.lessonToken,
+          lessonid: cred.lessonId,
+        }));
+      } catch (e) {
+        console.log('ws connect error', String(e));
+        record(this.env, `WS 连接失败：${cred.account} ${String(e).slice(0, 80)}`).catch(() => {});
+      }
+    }
+  }
+
   async answerTick() {
     const cfg = await readAnswerConfig(this.env);
     if (!cfg.enabled || !cfg.endpoint || !cfg.model || !cfg.apiKey) return false;
@@ -1230,6 +1303,7 @@ export class FastPoll {
     if (!creds.length) return false;
     const accounts = await readAccounts(this.env);
     const byName = new Map(accounts.map((a) => [a.name, a]));
+    await this.ensureSockets(creds, accounts);
     const tried = this._answerTried || (this._answerTried = new Map());
     // 5 分钟后重试，避免 AI 失败/未答的题每 4 秒重复调用 AI。
     const nowMs = Date.now();
@@ -1246,7 +1320,12 @@ export class FastPoll {
     const acc = byName.get(c.account);
     if (acc) {
       try {
-        await answerForLesson(this.env, cfg, c, acc, tried);
+        const wsPres = (this._presentations && this._presentations.get(c.key)) || '';
+        if (wsPres) {
+          await answerPresentations(this.env, cfg, c, acc, tried, [wsPres]);
+        } else {
+          await answerForLesson(this.env, cfg, c, acc, tried);
+        }
       } catch (e) {
         console.log('answer lesson error', String(e));
       }
@@ -1384,7 +1463,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v29-noabsorb',
+        build: 'v30-ws',
         fast,
         answer: {
           enabled: aCfg.enabled,
