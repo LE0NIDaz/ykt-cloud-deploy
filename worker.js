@@ -1135,12 +1135,13 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOp
       {
         // WS 的 unlockproblem 才是开题的第一手信号（presentation 里的 sendTime 可能一直是 0）。
         const w = wsOpen && wsOpen[String(p.problemId)];
-        if (w && w.dt > 0 && gate.gate !== 'unsupported' && gate.gate !== 'answered') {
+        if (w && (w.open || w.dt > 0) && gate.gate !== 'unsupported' && gate.gate !== 'answered') {
           const wlim = Number(w.limit || 0);
-          const wexp = wlim > 0 && now - Number(w.dt) > wlim * 1000 + 120000;
+          const wdt = Number(w.dt || 0);
+          const wexp = wdt > 0 && wlim > 0 && now - wdt > wlim * 1000 + 120000;
           gate = wexp
             ? { gate: 'expired', type: gate.type }
-            : { gate: 'open', type: gate.type, sendTime: Number(w.dt) };
+            : { gate: 'open', type: gate.type, sendTime: wdt || now };
         }
       }
       if (gate.gate === 'unsupported' || gate.gate === 'answered' || gate.gate === 'expired') continue;
@@ -1279,86 +1280,97 @@ export class FastPoll {
     if (next !== (raw || '[]')) await this.state.storage.put('answerCreds', next);
   }
 
+  async markOpen(key, probid, dt, limit) {
+    if (!probid) return;
+    try {
+      const raw = await this.state.storage.get('wsOpenMap:' + key);
+      let m = {};
+      try {
+        m = JSON.parse(raw || '{}');
+      } catch {}
+      m[probid] = { open: true, dt: dt || 0, limit: limit || 0 };
+      await this.state.storage.put('wsOpenMap:' + key, JSON.stringify(m));
+    } catch {}
+  }
+
   async ensureSockets(creds, accounts) {
     if (!this._sockets) this._sockets = new Map();
     if (!this._presentations) this._presentations = new Map();
+    if (!this._helloWaiters) this._helloWaiters = new Map();
     const byName = new Map(accounts.map((a) => [a.name, a]));
     const jobs = [];
     for (const cred of creds) {
       const acc = byName.get(cred.account);
       if (!acc || !acc.cookie || !cred.lessonToken || !acc.uid) continue;
       const key = cred.key;
-      const existing = this._sockets.get(key);
-      if (existing && (existing.readyState === 0 || existing.readyState === 1)) continue;
       const host = cred.domain || acc.domain || DEFAULT_DOMAIN;
       jobs.push((async () => {
         try {
-          const resp = await fetch(`https://${host}/wsapp/`, {
-            headers: {
-              Upgrade: 'websocket',
-              cookie: acc.cookie,
-              'user-agent': UA,
-              origin: `https://${host}`,
-            },
-          });
-          const ws = resp.webSocket;
-          if (!ws) return;
-          ws.accept();
-          this._sockets.set(key, ws);
-          let resolvePres = null;
-          const gotPres = new Promise((resolve) => {
-            resolvePres = resolve;
-          });
-          ws.addEventListener('message', (ev) => {
-            try {
-              let raw = ev.data;
-              if (typeof raw !== 'string') raw = new TextDecoder().decode(raw);
-              const data = JSON.parse(raw);
-              const op = data && data.op;
-              if (op === 'unlockproblem') {
-                const pr = data.problem || {};
-                const probid = String(pr.prob || pr.problemId || data.prob || '');
-                const wdt = Number(data.dt ?? pr.dt ?? 0);
-                const wlim = Number(pr.limit ?? data.limit ?? 0);
-                record(this.env, `WS 开题：${cred.account} prob=${probid} limit=${pr.limit ?? data.limit ?? ''} dt=${data.dt ?? pr.dt ?? ''}`).catch(() => {});
-                if (probid) {
-                  if (!this._wsOpen) this._wsOpen = new Map();
-                  const cur = this._wsOpen.get(key) || {};
-                  cur[probid] = { dt: wdt, limit: wlim };
-                  this._wsOpen.set(key, cur);
-                  this.state.storage.get('wsOpenMap:' + key).then((raw) => {
-                    let m = {};
+          let ws = this._sockets.get(key);
+          if (!ws || (ws.readyState !== 0 && ws.readyState !== 1)) {
+            const resp = await fetch(`https://${host}/wsapp/`, {
+              headers: {
+                Upgrade: 'websocket',
+                cookie: acc.cookie,
+                'user-agent': UA,
+                origin: `https://${host}`,
+              },
+            });
+            ws = resp.webSocket;
+            if (!ws) return;
+            ws.accept();
+            this._sockets.set(key, ws);
+            ws.addEventListener('message', (ev) => {
+              try {
+                let raw = ev.data;
+                if (typeof raw !== 'string') raw = new TextDecoder().decode(raw);
+                const data = JSON.parse(raw);
+                const op = data && data.op;
+                if (op === 'hello') {
+                  const w = this._helloWaiters.get(key);
+                  if (w) {
+                    this._helloWaiters.delete(key);
                     try {
-                      m = JSON.parse(raw || '{}');
+                      w(data);
                     } catch {}
-                    m[probid] = { dt: wdt, limit: wlim };
-                    return this.state.storage.put('wsOpenMap:' + key, JSON.stringify(m));
-                  }).catch(() => {});
-                }
-              } else if (op === 'hello' && Array.isArray(data.unlockedproblem) && data.unlockedproblem.length) {
-                record(this.env, `WS hello 已开放：${cred.account} ${JSON.stringify(data.unlockedproblem).slice(0, 150)}`).catch(() => {});
-              }
-              if (op === 'hello' || op === 'showpresentation' || op === 'slide' || op === 'slidenav') {
-                const pres =
-                  data.presentation || data.pres || (data.slide && data.slide.pres) || aaPresFromTimeline(data.timeline);
-                if (pres) {
-                  const s = String(pres);
-                  if (this._presentations.get(key) !== s) {
-                    this._presentations.set(key, s);
-                    this.state.storage.put('wsPres:' + key, s).catch(() => {});
-                    record(this.env, `WS 课件：${cred.account} ${cred.lessonName || cred.lessonId} → ${s}`).catch(() => {});
-                  }
-                  if (resolvePres) {
-                    const r = resolvePres;
-                    resolvePres = null;
-                    r(s);
                   }
                 }
-              }
-            } catch {}
-          });
-          ws.addEventListener('close', () => {
-            if (this._sockets.get(key) === ws) this._sockets.delete(key);
+                if (op === 'unlockproblem') {
+                  const pr = data.problem || {};
+                  const probid = String(pr.prob || pr.problemId || data.prob || '');
+                  const wdt = Number(data.dt ?? pr.dt ?? 0);
+                  const wlim = Number(pr.limit ?? data.limit ?? 0);
+                  record(this.env, `WS 开题：${cred.account} prob=${probid} limit=${pr.limit ?? data.limit ?? ''} dt=${data.dt ?? pr.dt ?? ''}`).catch(() => {});
+                  this.markOpen(key, probid, wdt, wlim).catch(() => {});
+                } else if (op === 'hello' && Array.isArray(data.unlockedproblem) && data.unlockedproblem.length) {
+                  record(this.env, `WS hello 已开放：${cred.account} ${JSON.stringify(data.unlockedproblem).slice(0, 150)}`).catch(() => {});
+                  for (const id of data.unlockedproblem) this.markOpen(key, String(id), 0, 0).catch(() => {});
+                }
+                if (op === 'hello' || op === 'showpresentation' || op === 'slide' || op === 'slidenav') {
+                  const pres =
+                    data.presentation || data.pres || (data.slide && data.slide.pres) || aaPresFromTimeline(data.timeline);
+                  if (pres) {
+                    const s = String(pres);
+                    if (this._presentations.get(key) !== s) {
+                      this._presentations.set(key, s);
+                      this.state.storage.put('wsPres:' + key, s).catch(() => {});
+                      record(this.env, `WS 课件：${cred.account} ${cred.lessonName || cred.lessonId} → ${s}`).catch(() => {});
+                    }
+                  }
+                }
+              } catch {}
+            });
+            ws.addEventListener('close', () => {
+              if (this._sockets.get(key) === ws) this._sockets.delete(key);
+            });
+          }
+          // 每轮都补发一次 hello：拿到最新课件 ID + 当前已开放题目列表（WS 可能被平台断开而漏掉 unlockproblem）。
+          const hello = new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(null), 2500);
+            this._helloWaiters.set(key, (data) => {
+              clearTimeout(timer);
+              resolve(data);
+            });
           });
           ws.send(JSON.stringify({
             op: 'hello',
@@ -1367,7 +1379,15 @@ export class FastPoll {
             auth: cred.lessonToken,
             lessonid: cred.lessonId,
           }));
-          await Promise.race([gotPres, new Promise((resolve) => setTimeout(resolve, 3000))]);
+          const helloData = await hello;
+          if (helloData) {
+            const pres =
+              helloData.presentation || helloData.pres || (helloData.slide && helloData.slide.pres) || aaPresFromTimeline(helloData.timeline);
+            if (pres) this._presentations.set(key, String(pres));
+            if (Array.isArray(helloData.unlockedproblem)) {
+              for (const id of helloData.unlockedproblem) await this.markOpen(key, String(id), 0, 0);
+            }
+          }
         } catch (e) {
           console.log('ws connect error', String(e));
           record(this.env, `WS 连接失败：${cred.account} ${String(e).slice(0, 80)}`).catch(() => {});
@@ -1562,7 +1582,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v37-err',
+        build: 'v38-hello',
         fast,
         answer: {
           enabled: aCfg.enabled,
