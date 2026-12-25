@@ -763,6 +763,9 @@ async function readAnswerConfig(env) {
     endpoint: String(v.endpoint || ''),
     model: String(v.model || ''),
     apiKey: String(v.apiKey || ''),
+    prefetch: v.prefetch !== false,
+    preview: v.preview === true,
+    delaySeconds: Number.isFinite(Number(v.delaySeconds)) ? Math.max(0, Number(v.delaySeconds)) : 3,
   };
 }
 
@@ -865,8 +868,13 @@ async function aaAskAi(cfg, p, type) {
   }
   const content = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
   const parsed = aaParseJson(content);
+  return aaValidateParsed(parsed, { token, type, options, blankCount, maxSelectable });
+}
+
+/// 校验 AI 返回的 JSON 是否符合题目要求；通过返回 {value, summary}，否则 null。
+function aaValidateParsed(parsed, { token, type, options, blankCount, maxSelectable }) {
   if (!parsed || Number(parsed.schema_version) !== 1) return null;
-  if (parsed.question_token != null && String(parsed.question_token) !== token) return null;
+  if (parsed.question_token != null && token != null && String(parsed.question_token) !== token) return null;
   if (Number(parsed.problem_type) !== type) return null;
   if (parsed.status !== 'answered') return null;
   const a = parsed.answer && typeof parsed.answer === 'object' ? parsed.answer : {};
@@ -892,6 +900,20 @@ async function aaAskAi(cfg, p, type) {
   }
   return null;
 }
+
+/// 判断题目当前状态：unsupported / answered / not-open / expired / open。
+function aaProblemGate(p, now) {
+  const type = Number(p.problemType || 0);
+  if (![1, 2, 3, 4, 5, 6].includes(type)) return { gate: 'unsupported', type };
+  if (p.result != null) return { gate: 'answered', type };
+  const sendTime = Number(p.sendTime || 0);
+  if (!sendTime || sendTime <= 0) return { gate: 'not-open', type, sendTime: 0 };
+  const limit = Number(p.limit || 0);
+  const windowMs = limit > 0 ? limit * 1000 + 120000 : 15 * 60 * 1000;
+  if (now - sendTime > windowMs) return { gate: 'expired', type, sendTime };
+  return { gate: 'open', type, sendTime };
+}
+
 
 async function answerForLesson(env, cfg, cred, account, tried) {
   const host = cred.domain || account.domain || DEFAULT_DOMAIN;
@@ -928,6 +950,8 @@ async function answerForLesson(env, cfg, cred, account, tried) {
   if (!presIds.length) return 0;
 
   let submitted = 0;
+  let prefetched = 0;
+  let prefetchBudget = 3;
   for (const pid of presIds.slice(0, 3)) {
     let pr;
     try {
@@ -952,21 +976,66 @@ async function answerForLesson(env, cfg, cred, account, tried) {
     for (const s of slides) {
       const p = s && s.problem;
       if (!p || !p.problemId) continue;
-      const type = Number(p.problemType || 0);
-      if (![1, 2, 3, 4, 5, 6].includes(type)) continue;
-      if (p.result != null) continue;
-      const sendTime = Number(p.sendTime || 0);
-      if (!sendTime || sendTime <= 0) continue;
-      const limit = Number(p.limit || 0);
       const now = Date.now();
-      const windowMs = limit > 0 ? limit * 1000 + 120000 : 15 * 60 * 1000;
-      if (now - sendTime > windowMs) continue;
+      const gate = aaProblemGate(p, now);
+      if (gate.gate === 'unsupported' || gate.gate === 'answered' || gate.gate === 'expired') continue;
+      const preKey = `pre:${cred.lessonId}:${p.problemId}`;
+      if (gate.gate === 'not-open') {
+        // 提前分析：还没开的题先缓存答案，开题时直接提交。
+        if (cfg.prefetch === false) continue;
+        if (prefetchBudget <= 0) continue;
+        if (tried.has('pre|' + preKey)) continue;
+        if (await env.YKT_KV.get(preKey)) continue;
+        prefetchBudget -= 1;
+        tried.set('pre|' + preKey, now);
+        const preAns = await aaAskAi(cfg, p, gate.type);
+        if (preAns) {
+          await env.YKT_KV.put(preKey, JSON.stringify({ ...preAns, type: gate.type }), { expirationTtl: 21600 });
+          prefetched += 1;
+        }
+        continue;
+      }
+      if (cfg.delaySeconds > 0 && now - gate.sendTime < cfg.delaySeconds * 1000) continue;
       const ansKey = `ans:${cred.account}:${cred.lessonId}:${p.problemId}`;
       if (tried.has(ansKey)) continue;
       if (await env.YKT_KV.get(ansKey)) continue;
-      const ans = await aaAskAi(cfg, p, type);
-      tried.set(ansKey, Date.now());
+      let ans = null;
+      try {
+        const rawPre = await env.YKT_KV.get(preKey);
+        if (rawPre) {
+          const cached = JSON.parse(rawPre);
+          if (cached && cached.value != null && Number(cached.type) === gate.type) {
+            ans = { value: cached.value, summary: cached.summary || '' };
+          }
+        }
+      } catch {}
+      if (!ans) ans = await aaAskAi(cfg, p, gate.type);
+      tried.set(ansKey, now);
       if (!ans) continue;
+      if (cfg.preview === true) {
+        await env.YKT_KV.put(ansKey, '1', { expirationTtl: 6 * 3600 });
+        await record(env, `云端答题（试答，不提交）：${cred.account} ${cred.lessonName || cred.lessonId} ${ans.summary}`);
+        continue;
+      }
+      // 提交前再核一次课件：如果用户已经手动作答，就不抢答了。
+      try {
+        const chk = await fetch(
+          `https://${host}/api/v3/lesson/presentation/fetch?presentation_id=${encodeURIComponent(pid)}`,
+          { headers: headers(cookie, host, bearer) },
+        );
+        absorbAccountCookies(account, chk);
+        if (chk.ok) {
+          const cj = await chk.json();
+          const cPd = (cj && cj.data && cj.data.data) || (cj && cj.data) || {};
+          const cp = (cPd.slides || [])
+            .map((x) => x && x.problem)
+            .find((x) => x && String(x.problemId) === String(p.problemId));
+          if (cp && cp.result != null) {
+            await record(env, `云端答题：${cred.account} ${cred.lessonName || cred.lessonId} 已有作答（手动），跳过`);
+            continue;
+          }
+        }
+      } catch {}
       try {
         const sr = await fetch(`https://${host}/api/v3/lesson/problem/answer`, {
           method: 'POST',
@@ -974,7 +1043,7 @@ async function answerForLesson(env, cfg, cred, account, tried) {
           body: JSON.stringify({
             problemId: String(p.problemId),
             dt: Date.now(),
-            problemType: type,
+            problemType: gate.type,
             result: ans.value,
           }),
         });
@@ -995,11 +1064,78 @@ async function answerForLesson(env, cfg, cred, account, tried) {
       }
     }
   }
+  if (prefetched > 0) {
+    await record(env, `提前分析：${cred.account} ${cred.lessonName || cred.lessonId} 缓存 ${prefetched} 道题`);
+  }
   return submitted;
 }
 
 function shownNonEmpty(arr) {
   return Array.isArray(arr) && arr.length > 0;
+}
+
+/// 云端答题自检：全部本地模拟，不发任何真实课堂请求。
+function aaSelfCheck() {
+  const mk = (type, opts, blanks, extra = {}) => ({
+    problemId: 'sim-' + type,
+    problemType: type,
+    body: '模拟题',
+    options: opts,
+    blanks: Array.from({ length: blanks }, (_, i) => ({ num: i + 1 })),
+    ...extra,
+  });
+  const singleP = mk(1, [{ key: 'A', value: '甲' }, { key: 'B', value: '乙' }], 0);
+  const multiP = mk(2, [{ key: 'A', value: '甲' }, { key: 'B', value: '乙' }, { key: 'C', value: '丙' }], 0);
+  const pollP = mk(3, [{ key: 'A', value: '甲' }, { key: 'B', value: '乙' }], 0, { pollingCount: 1 });
+  const blankP = mk(4, [], 1);
+  const shortP = mk(5, [], 0);
+  const cases = [];
+  const metaOf = (p, token) => {
+    const type = Number(p.problemType);
+    const options = (p.options || []).map((o) => ({ key: String(o.key), value: aaStripHtml(o.value) }));
+    const blankCount = (p.blanks || []).length;
+    const maxSelectable = type === 1 || type === 6
+      ? 1
+      : type === 2
+        ? options.length
+        : type === 3
+          ? Math.max(1, Math.min(Number(p.pollingCount || 1) || 1, options.length))
+          : 1;
+    return { token, type, options, blankCount, maxSelectable };
+  };
+  const P = (type, answer, extra = {}) => ({
+    schema_version: 1,
+    question_token: 't',
+    problem_type: type,
+    status: 'answered',
+    answer,
+    ...extra,
+  });
+  const val = (name, expectOk, parsed, prob) => {
+    const got = aaValidateParsed(parsed, metaOf(prob, 't'));
+    cases.push({ name, ok: (got !== null) === expectOk, expect: expectOk ? 'accepted' : 'rejected' });
+  };
+  val('单选', true, P(1, { option_keys: ['B'] }), singleP);
+  val('多选', true, P(2, { option_keys: ['A', 'C'] }), multiP);
+  val('投票', true, P(3, { option_keys: ['B'] }), pollP);
+  val('填空', true, P(4, { blank_values: ['答案'] }), blankP);
+  val('简答', true, P(5, { text: '4' }), shortP);
+  val('单选返回多个选项', false, P(1, { option_keys: ['A', 'B'] }), singleP);
+  val('不存在的选项', false, P(2, { option_keys: ['Z'] }), multiP);
+  val('投票超出可选数量', false, P(3, { option_keys: ['A', 'B'] }), pollP);
+  val('空白简答被拒绝', false, P(5, { text: ' ' }), shortP);
+  val('不确定状态不提交', false, { schema_version: 1, question_token: 't', problem_type: 1, status: 'uncertain', answer: {} }, singleP);
+  val('token 不一致', false, P(1, { option_keys: ['B'] }, { question_token: 'x' }), singleP);
+  const gate = (name, expect, prob, now) => {
+    const g = aaProblemGate(prob, now);
+    cases.push({ name, ok: g.gate === expect, expect, got: g.gate });
+  };
+  gate('已有作答跳过', 'answered', { ...singleP, result: ['A'] }, 1000);
+  gate('未开题', 'not-open', { ...singleP, sendTime: 0 }, 1000);
+  gate('已开题在时限内', 'open', { ...singleP, sendTime: 1000, limit: 60 }, 5000);
+  gate('超过时限', 'expired', { ...singleP, sendTime: 1000, limit: 1 }, 500000);
+  const passed = cases.filter((c) => c.ok).length;
+  return { ok: passed === cases.length, passed, total: cases.length, cases, note: '本地模拟，无真实课堂请求' };
 }
 
 // ---- 加速轮询：Durable Object 闹钟 ----
@@ -1216,7 +1352,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v14-answer',
+        build: 'v15-prefetch',
         fast,
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
@@ -1409,10 +1545,25 @@ export default {
       return json({ ok: result.failures.length === 0, ...result });
     }
 
+    if (url.pathname === '/api/answer/selfcheck') {
+      const report = aaSelfCheck();
+      await record(env, `云端答题自检：${report.passed}/${report.total}${report.ok ? ' 通过' : ' 有问题'}（本地模拟，无真实课堂请求）`);
+      return json(report);
+    }
+
     if (url.pathname === '/api/answer/config') {
       if (request.method === 'GET') {
         const cfg = await readAnswerConfig(env);
-        return json({ ok: true, enabled: cfg.enabled, endpoint: cfg.endpoint, model: cfg.model, hasKey: !!cfg.apiKey });
+        return json({
+          ok: true,
+          enabled: cfg.enabled,
+          endpoint: cfg.endpoint,
+          model: cfg.model,
+          hasKey: !!cfg.apiKey,
+          prefetch: cfg.prefetch,
+          preview: cfg.preview,
+          delaySeconds: cfg.delaySeconds,
+        });
       }
       if (request.method === 'POST') {
         let body = {};
@@ -1425,6 +1576,9 @@ export default {
           endpoint: body.endpoint !== undefined ? String(body.endpoint || '').trim() : cur.endpoint,
           model: body.model !== undefined ? String(body.model || '').trim() : cur.model,
           apiKey: body.apiKey !== undefined ? String(body.apiKey || '').trim() : cur.apiKey,
+          prefetch: body.prefetch !== undefined ? body.prefetch !== false : cur.prefetch,
+          preview: body.preview !== undefined ? body.preview === true : cur.preview,
+          delaySeconds: body.delaySeconds !== undefined ? Math.max(0, Number(body.delaySeconds) || 0) : cur.delaySeconds,
         };
         await env.YKT_KV.put('answer_config', JSON.stringify(next));
         await record(env, `云端答题配置已更新：${next.enabled ? '已开启' : '已关闭'}`);
