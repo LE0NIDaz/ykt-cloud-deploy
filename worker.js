@@ -1357,7 +1357,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v20-uid',
+        build: 'v21-uidstat',
         fast,
         answer: {
           enabled: aCfg.enabled,
@@ -1374,6 +1374,7 @@ export default {
           name: a.name,
           domain: a.domain || DEFAULT_DOMAIN,
           enabled: settings.accounts[a.name] !== false,
+          hasUid: !!a.uid,
         })),
         events,
       });
