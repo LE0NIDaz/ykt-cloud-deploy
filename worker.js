@@ -983,10 +983,12 @@ async function aaLessonPresentationList(env, host, cookie, bearer, accountName, 
       }
       if (raw && raw.length) {
         await record(env, `云端答题诊断：${accountName} 课堂报告不可用（HTTP ${detail.status}），改用 lesson-info 取得 ${raw.length} 个课件`);
-      } else {
-        const keys = idd ? Object.keys(idd).slice(0, 10).join(',') : 'null';
-        await record(env, `云端答题诊断：${accountName} lesson-info HTTP ${info.status} code=${info.j.code ?? ''} ${info.j.msg || ''} keys=${keys}`);
       }
+    }
+    if (!raw || !raw.length) {
+      const keys = idd ? Object.keys(idd).slice(0, 10).join(',') : 'null';
+      const bodyHead = JSON.stringify(info.j || {}).slice(0, 120);
+      await record(env, `云端答题诊断：${accountName} lesson-info HTTP ${info.status} code=${info.j.code ?? ''} ${info.j.msg || ''} keys=${keys} body=${bodyHead}`);
     }
   }
   if (!raw || !raw.length) {
@@ -1357,7 +1359,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v21-uidstat',
+        build: 'v22-info',
         fast,
         answer: {
           enabled: aCfg.enabled,
