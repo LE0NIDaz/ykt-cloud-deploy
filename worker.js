@@ -1424,6 +1424,7 @@ export class FastPoll {
         }
       } catch (e) {
         console.log('answer lesson error', String(e));
+        record(this.env, `答题异常：${c.account} ${String(e).slice(0, 140)}`).catch(() => {});
       }
     }
     if (accounts.some((a) => a.cookieUpdated)) {
@@ -1464,6 +1465,7 @@ export class FastPoll {
         answerActive = await this.answerTick();
       } catch (e) {
         console.log('answerTick error', String(e));
+        record(this.env, `答题异常：${String(e).slice(0, 140)}`).catch(() => {});
       }
     }
     const settings = await readSettings(this.env);
@@ -1560,7 +1562,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v36-wsopen',
+        build: 'v37-err',
         fast,
         answer: {
           enabled: aCfg.enabled,
