@@ -689,6 +689,9 @@ async function pollAll(env, cachedCreds = null) {
               }
             } catch {}
           }
+          if (cred && lesson.rawKeys) {
+            accountEvents.push(`诊断 ${account.name} 已签到课 keys=${String(lesson.rawKeys || '').slice(0, 120)}`);
+          }
           if (cred) {
             signedInfo.push({
               key: `${account.name}|${lessonId}`,
@@ -1368,7 +1371,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v23-keys',
+        build: 'v24-keys2',
         fast,
         answer: {
           enabled: aCfg.enabled,
