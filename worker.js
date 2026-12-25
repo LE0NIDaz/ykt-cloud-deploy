@@ -955,8 +955,12 @@ async function answerForLesson(env, cfg, cred, account, tried) {
       { headers: headers(cookie, host) },
     );
     absorbAccountCookies(account, rr);
-    if (!rr.ok) return 0;
-  } catch {
+    if (!rr.ok) {
+      await record(env, `云端答题诊断：${account.name} 课堂报告 HTTP ${rr.status}`);
+      return 0;
+    }
+  } catch (e) {
+    await record(env, `云端答题诊断：${account.name} 课堂报告异常 ${String(e).slice(0, 80)}`);
     return 0;
   }
   let rj = {};
@@ -965,8 +969,16 @@ async function answerForLesson(env, cfg, cred, account, tried) {
   } catch {
     return 0;
   }
+  if (rj.code != null && rj.code !== 0) {
+    await record(env, `云端答题诊断：${account.name} 课堂报告 code=${rj.code} ${rj.msg || ''}`);
+    return 0;
+  }
   const rd = (rj && rj.data) || {};
   const rawPres = Array.isArray(rd.presentation) ? rd.presentation : [];
+  if (!rawPres.length) {
+    await record(env, `云端答题诊断：${account.name} 报告里没有课件 keys=${Object.keys(rd).slice(0, 10).join(',')} presentation=${Array.isArray(rd.presentation) ? 0 : typeof rd.presentation}`);
+    return 0;
+  }
   let presIds = rawPres.map((x) => String((x && (x.presentationId || x.presentation_id)) || '')).filter(Boolean);
   if (shownNonEmpty(presIds)) {
     const shown = rawPres
@@ -988,7 +1000,10 @@ async function answerForLesson(env, cfg, cred, account, tried) {
         { headers: headers(cookie, host, bearer) },
       );
       absorbAccountCookies(account, pr);
-      if (!pr.ok) continue;
+      if (!pr.ok) {
+        await record(env, `云端答题诊断：${account.name} 取课件 HTTP ${pr.status}`);
+        continue;
+      }
     } catch {
       continue;
     }
@@ -998,9 +1013,15 @@ async function answerForLesson(env, cfg, cred, account, tried) {
     } catch {
       continue;
     }
-    if (pj.code !== 0 && pj.code != null) continue;
+    if (pj.code !== 0 && pj.code != null) {
+      await record(env, `云端答题诊断：${account.name} 取课件 code=${pj.code} ${pj.msg || ''}`);
+      continue;
+    }
     const pd = (pj.data && pj.data.data) || pj.data || {};
     const slides = pd.slides || [];
+    if (!slides.length) {
+      await record(env, `云端答题诊断：${account.name} 课件页数为 0 dataKeys=${Object.keys(pd).slice(0, 10).join(',')}`);
+    }
     for (const s of slides) {
       const p = s && s.problem;
       if (!p || !p.problemId) continue;
@@ -1308,7 +1329,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v17-cred',
+        build: 'v18-diag',
         fast,
         answer: {
           enabled: aCfg.enabled,
