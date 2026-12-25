@@ -1072,7 +1072,7 @@ async function answerForLesson(env, cfg, cred, account, tried) {
   return answerPresentations(env, cfg, cred, account, tried, presIds);
 }
 
-async function answerPresentations(env, cfg, cred, account, tried, presIds) {
+async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOpen = null) {
   if (!presIds || !presIds.length) return 0;
   const host = cred.domain || account.domain || DEFAULT_DOMAIN;
   const cookie = account.cookie;
@@ -1131,7 +1131,18 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds) {
       const p = s && s.problem;
       if (!p || !p.problemId) continue;
       const now = Date.now();
-      const gate = aaProblemGate(p, now);
+      let gate = aaProblemGate(p, now);
+      {
+        // WS 的 unlockproblem 才是开题的第一手信号（presentation 里的 sendTime 可能一直是 0）。
+        const w = wsOpen && wsOpen[String(p.problemId)];
+        if (w && w.dt > 0 && gate.gate !== 'unsupported' && gate.gate !== 'answered') {
+          const wlim = Number(w.limit || 0);
+          const wexp = wlim > 0 && now - Number(w.dt) > wlim * 1000 + 120000;
+          gate = wexp
+            ? { gate: 'expired', type: gate.type }
+            : { gate: 'open', type: gate.type, sendTime: Number(w.dt) };
+        }
+      }
       if (gate.gate === 'unsupported' || gate.gate === 'answered' || gate.gate === 'expired') continue;
       const preKey = `pre:${cred.lessonId}:${p.problemId}`;
       if (gate.gate === 'not-open') {
@@ -1306,8 +1317,24 @@ export class FastPoll {
               const op = data && data.op;
               if (op === 'unlockproblem') {
                 const pr = data.problem || {};
-                const probid = pr.prob || pr.problemId || data.prob || '';
+                const probid = String(pr.prob || pr.problemId || data.prob || '');
+                const wdt = Number(data.dt ?? pr.dt ?? 0);
+                const wlim = Number(pr.limit ?? data.limit ?? 0);
                 record(this.env, `WS 开题：${cred.account} prob=${probid} limit=${pr.limit ?? data.limit ?? ''} dt=${data.dt ?? pr.dt ?? ''}`).catch(() => {});
+                if (probid) {
+                  if (!this._wsOpen) this._wsOpen = new Map();
+                  const cur = this._wsOpen.get(key) || {};
+                  cur[probid] = { dt: wdt, limit: wlim };
+                  this._wsOpen.set(key, cur);
+                  this.state.storage.get('wsOpenMap:' + key).then((raw) => {
+                    let m = {};
+                    try {
+                      m = JSON.parse(raw || '{}');
+                    } catch {}
+                    m[probid] = { dt: wdt, limit: wlim };
+                    return this.state.storage.put('wsOpenMap:' + key, JSON.stringify(m));
+                  }).catch(() => {});
+                }
               } else if (op === 'hello' && Array.isArray(data.unlockedproblem) && data.unlockedproblem.length) {
                 record(this.env, `WS hello 已开放：${cred.account} ${JSON.stringify(data.unlockedproblem).slice(0, 150)}`).catch(() => {});
               }
@@ -1385,7 +1412,13 @@ export class FastPoll {
         let wsPres = (this._presentations && this._presentations.get(c.key)) || '';
         if (!wsPres) wsPres = String((await this.state.storage.get('wsPres:' + c.key)) || '');
         if (wsPres) {
-          await answerPresentations(this.env, cfg, c, acc, tried, [wsPres]);
+          let wsOpen = {};
+          try {
+            wsOpen = JSON.parse((await this.state.storage.get('wsOpenMap:' + c.key)) || '{}');
+          } catch {
+            wsOpen = {};
+          }
+          await answerPresentations(this.env, cfg, c, acc, tried, [wsPres], wsOpen);
         } else {
           await answerForLesson(this.env, cfg, c, acc, tried);
         }
@@ -1527,7 +1560,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v35-ws-unlock',
+        build: 'v36-wsopen',
         fast,
         answer: {
           enabled: aCfg.enabled,
