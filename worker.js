@@ -888,13 +888,18 @@ async function aaAskAi(env, cfg, p, type) {
     '{"option_keys":["A"],"blank_values":["..."],"text":"..."},"confidence":0.0}。' +
     '规则：选择题只能使用题目给出的选项 key，单选/判断只能一个，多选不得重复，投票不超过 max_selectable；' +
     '填空 blank_values 数量必须等于 blank_count；主观题写在 text；status 为 uncertain 时 answer 三个字段留空。';
+  const styleHints = ['语言简洁口语一些', '表述书面、完整一些', '换一组句式结构', '调整论述的先后顺序'];
+  const subjectiveHint =
+    type === 5
+      ? ` 这是主观题：请独立用自己的语言作答（${styleHints[Math.floor(Math.random() * styleHints.length)]}），不要照搬别人的表述。`
+      : '';
   const reqBody = {
     model: cfg.model,
     messages: [
-      { role: 'system', content: system },
+      { role: 'system', content: system + subjectiveHint },
       { role: 'user', content: JSON.stringify(q) },
     ],
-    temperature: 0.2,
+    temperature: type === 5 ? 0.9 : 0.2,
     response_format: { type: 'json_object' },
   };
   const post = () =>
@@ -1140,7 +1145,7 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOp
         }
       }
       if (gate.gate === 'unsupported' || gate.gate === 'answered' || gate.gate === 'expired') continue;
-      const preKey = `pre:${cred.lessonId}:${p.problemId}`;
+      const preKey = gate.type === 5 ? `pre:${cred.account}:${cred.lessonId}:${p.problemId}` : `pre:${cred.lessonId}:${p.problemId}`;
       if (gate.gate === 'not-open') {
         // 提前分析：还没开的题先缓存答案，开题时直接提交。
         if (cfg.prefetch === false) continue;
@@ -1417,31 +1422,31 @@ export class FastPoll {
     } else if (!this._answerTriedAt) {
       this._answerTriedAt = nowMs;
     }
-    // 每轮只处理一个账号（轮转），避免 AI 调用把 alarm 拖太久导致下次闹钟迟到。
-    const idx = Number((await this.state.storage.get('credCursor')) || 0) % creds.length;
-    const c = creds[idx];
-    await this.state.storage.put('credCursor', idx + 1);
-    const acc = byName.get(c.account);
-    if (acc) {
-      try {
-        let wsPres = (this._presentations && this._presentations.get(c.key)) || '';
-        if (!wsPres) wsPres = String((await this.state.storage.get('wsPres:' + c.key)) || '');
-        if (wsPres) {
-          let wsOpen = {};
-          try {
-            wsOpen = JSON.parse((await this.state.storage.get('wsOpenMap:' + c.key)) || '{}');
-          } catch {
-            wsOpen = {};
+    // 账号之间并发处理，避免轮转导致每个账号要等好几轮才答一次。
+    await Promise.all(
+      creds.map(async (c) => {
+        const acc = byName.get(c.account);
+        if (!acc) return;
+        try {
+          let wsPres = (this._presentations && this._presentations.get(c.key)) || '';
+          if (!wsPres) wsPres = String((await this.state.storage.get('wsPres:' + c.key)) || '');
+          if (wsPres) {
+            let wsOpen = {};
+            try {
+              wsOpen = JSON.parse((await this.state.storage.get('wsOpenMap:' + c.key)) || '{}');
+            } catch {
+              wsOpen = {};
+            }
+            await answerPresentations(this.env, cfg, c, acc, tried, [wsPres], wsOpen);
+          } else {
+            await answerForLesson(this.env, cfg, c, acc, tried);
           }
-          await answerPresentations(this.env, cfg, c, acc, tried, [wsPres], wsOpen);
-        } else {
-          await answerForLesson(this.env, cfg, c, acc, tried);
+        } catch (e) {
+          console.log('answer lesson error', String(e));
+          record(this.env, `答题异常：${c.account} ${String(e).slice(0, 140)}`).catch(() => {});
         }
-      } catch (e) {
-        console.log('answer lesson error', String(e));
-        record(this.env, `答题异常：${c.account} ${String(e).slice(0, 140)}`).catch(() => {});
-      }
-    }
+      }),
+    );
     if (accounts.some((a) => a.cookieUpdated)) {
       await writeAccounts(this.env, accounts);
       for (const a of accounts) delete a.cookieUpdated;
@@ -1577,7 +1582,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v39-qinfo',
+        build: 'v40-concurrent',
         fast,
         answer: {
           enabled: aCfg.enabled,
