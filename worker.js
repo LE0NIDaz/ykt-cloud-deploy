@@ -859,7 +859,7 @@ function aaParseJson(text) {
   return null;
 }
 
-async function aaAskAi(cfg, p, type) {
+async function aaAskAi(env, cfg, p, type) {
   const options = Array.isArray(p.options)
     ? p.options.map((o) => ({ key: String((o && o.key) ?? ''), value: aaStripHtml(o && o.value) }))
     : [];
@@ -911,19 +911,40 @@ async function aaAskAi(cfg, p, type) {
       delete reqBody.response_format;
       res = await post();
     }
-  } catch {
+  } catch (e) {
+    await record(env, `云端 AI 失败：请求异常 ${String(e).slice(0, 80)}`);
     return null;
   }
-  if (!res.ok) return null;
+  if (!res.ok) {
+    let body = '';
+    try {
+      body = (await res.text()).slice(0, 100);
+    } catch {}
+    await record(env, `云端 AI 失败：HTTP ${res.status} ${body}`);
+    return null;
+  }
   let j = {};
   try {
     j = await res.json();
   } catch {
+    await record(env, '云端 AI 失败：响应不是 JSON');
     return null;
   }
-  const content = j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+  const msg = j && j.choices && j.choices[0] && j.choices[0].message;
+  const content = msg && msg.content;
+  if (!content || !String(content).trim()) {
+    const reason = msg && msg.reasoning_content ? '只有 reasoning_content' : '内容为空';
+    await record(env, `云端 AI 失败：返回${reason}（finish=${(j.choices && j.choices[0] && j.choices[0].finish_reason) || '?'}）`);
+    return null;
+  }
   const parsed = aaParseJson(content);
-  return aaValidateParsed(parsed, { token, type, options, blankCount, maxSelectable });
+  if (!parsed) {
+    await record(env, `云端 AI 失败：返回不是 JSON ${String(content).slice(0, 80)}`);
+    return null;
+  }
+  const ok = aaValidateParsed(parsed, { token, type, options, blankCount, maxSelectable });
+  if (!ok) await record(env, `云端 AI 答案未通过校验（type=${type} status=${parsed.status || '?'}）`);
+  return ok;
 }
 
 /// 校验 AI 返回的 JSON 是否符合题目要求；通过返回 {value, summary}，否则 null。
@@ -1083,6 +1104,22 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds) {
     }
     const pd = (pj.data && pj.data.data) || pj.data || {};
     const slides = pd.slides || [];
+    {
+      let nProb = 0;
+      let nOpen = 0;
+      let nNot = 0;
+      let nDone = 0;
+      for (const s of slides) {
+        const pp = s && s.problem;
+        if (!pp || !pp.problemId) continue;
+        nProb += 1;
+        const g = aaProblemGate(pp, Date.now());
+        if (g.gate === 'open') nOpen += 1;
+        else if (g.gate === 'not-open') nNot += 1;
+        else if (g.gate === 'answered') nDone += 1;
+      }
+      await record(env, `云端答题：${cred.account} 课件题数 ${nProb}（开题 ${nOpen}，未开 ${nNot}，已答 ${nDone}）`);
+    }
     if (!slides.length) {
       await record(env, `云端答题诊断：${account.name} 课件页数为 0 dataKeys=${Object.keys(pd).slice(0, 10).join(',')}`);
     }
@@ -1101,7 +1138,7 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds) {
         if (await env.YKT_KV.get(preKey)) continue;
         prefetchBudget -= 1;
         tried.set('pre|' + preKey, now);
-        const preAns = await aaAskAi(cfg, p, gate.type);
+        const preAns = await aaAskAi(env, cfg, p, gate.type);
         if (preAns) {
           await env.YKT_KV.put(preKey, JSON.stringify({ ...preAns, type: gate.type }), { expirationTtl: 21600 });
           prefetched += 1;
@@ -1121,7 +1158,7 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds) {
           }
         }
       } catch {}
-      if (!ans) ans = await aaAskAi(cfg, p, gate.type);
+      if (!ans) ans = await aaAskAi(env, cfg, p, gate.type);
       tried.set(ansKey, now);
       if (!ans) continue;
       try {
@@ -1464,7 +1501,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v31-ws-https',
+        build: 'v32-ai-diag',
         fast,
         answer: {
           enabled: aCfg.enabled,
