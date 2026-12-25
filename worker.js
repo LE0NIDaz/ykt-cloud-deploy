@@ -669,7 +669,7 @@ async function pollAll(env, cachedCreds = null) {
         const authDead = /50000|UNAUTHENTICATED/i.test(String(error));
         failures.push(
           authDead
-            ? `${account.name}: 登录状态失效（50000）[${sidInfo(account.cookie)}]，请在 App「云端签到」重新上传凭据`
+            ? `${account.name}: 接口返回 50000（多为临时抖动），下一轮自动重试`
             : `${account.name}: ${error}`,
         );
         return { accountSigned, accountEvents };
@@ -769,7 +769,7 @@ async function pollAll(env, cachedCreds = null) {
           }
           accountEvents.push(`${account.name} 已签到 ${lesson.courseName || lessonId}`);
         } else if (/50000|UNAUTHENTICATED/i.test(String(result.detail))) {
-          failures.push(`${account.name} 签到失败：登录状态失效（50000），请在 App「云端签到」重新上传凭据`);
+          failures.push(`${account.name} 签到返回 50000（多为临时抖动），稍后自动重试`);
         } else {
           failures.push(`${account.name} 签到失败: ${result.detail}`);
         }
@@ -1307,7 +1307,9 @@ export class FastPoll {
       jobs.push((async () => {
         try {
           let ws = this._sockets.get(key);
+          let fresh = false;
           if (!ws || (ws.readyState !== 0 && ws.readyState !== 1)) {
+            fresh = true;
             const resp = await fetch(`https://${host}/wsapp/`, {
               headers: {
                 Upgrade: 'websocket',
@@ -1364,7 +1366,11 @@ export class FastPoll {
               if (this._sockets.get(key) === ws) this._sockets.delete(key);
             });
           }
-          // 每轮都补发一次 hello：拿到最新课件 ID + 当前已开放题目列表（WS 可能被平台断开而漏掉 unlockproblem）。
+          // 新连接必须 hello；已连上的 30 秒补一次即可，避免每轮请求太多触发平台抖动。
+          if (!this._helloAt) this._helloAt = new Map();
+          const lastHello = this._helloAt.get(key) || 0;
+          if (!fresh && Date.now() - lastHello < 30000) return;
+          this._helloAt.set(key, Date.now());
           const hello = new Promise((resolve) => {
             const timer = setTimeout(() => resolve(null), 2500);
             this._helloWaiters.set(key, (data) => {
@@ -1582,7 +1588,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v40-concurrent',
+        build: 'v41-soft',
         fast,
         answer: {
           enabled: aCfg.enabled,
