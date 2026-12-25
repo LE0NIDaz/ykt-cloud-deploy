@@ -98,6 +98,14 @@ const CLIENT_HEADERS = {
   version: '1.3.7',
 };
 
+/// 只显示 sessionid 的前 6 位与长度，便于对比会话是否被服务端换过。
+function sidInfo(cookie) {
+  const m = String(cookie || '').match(/(?:^|;\s*)sessionid=([^;]+)/i);
+  if (!m) return 'no-sessionid';
+  const v = m[1].trim();
+  return `${v.slice(0, 6)}…(len ${v.length})`;
+}
+
 function headers(cookie, domain, auth, uid) {
   const host = domain || DEFAULT_DOMAIN;
   const h = {
@@ -654,7 +662,7 @@ async function pollAll(env, cachedCreds = null) {
         const authDead = /50000|UNAUTHENTICATED/i.test(String(error));
         failures.push(
           authDead
-            ? `${account.name}: 登录状态失效（50000），请在 App「云端签到」重新上传凭据`
+            ? `${account.name}: 登录状态失效（50000）[${sidInfo(account.cookie)}]，请在 App「云端签到」重新上传凭据`
             : `${account.name}: ${error}`,
         );
         return { accountSigned, accountEvents };
@@ -777,8 +785,11 @@ async function pollAll(env, cachedCreds = null) {
   if (accounts.some((a) => a.discovered || a.cookieUpdated)) {
     await writeAccounts(env, accounts);
     for (const a of accounts) {
+      if (a.cookieUpdated) {
+        await record(env, `Cookie 已刷新：${a.name} [${sidInfo(a.cookie)}]`);
+        delete a.cookieUpdated;
+      }
       delete a.discovered;
-      delete a.cookieUpdated;
     }
   }
   return { signedCount, failures, ran: true, signedInfo, activeKeys };
@@ -882,6 +893,7 @@ async function aaAskAi(cfg, p, type) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', authorization: `Bearer ${cfg.apiKey}` },
       body: JSON.stringify(reqBody),
+      signal: AbortSignal.timeout(15000),
     });
   let res;
   try {
@@ -1221,9 +1233,12 @@ export class FastPoll {
     } else if (!this._answerTriedAt) {
       this._answerTriedAt = nowMs;
     }
-    for (const c of creds) {
-      const acc = byName.get(c.account);
-      if (!acc) continue;
+    // 每轮只处理一个账号（轮转），避免 AI 调用把 alarm 拖太久导致下次闹钟迟到。
+    const idx = Number((await this.state.storage.get('credCursor')) || 0) % creds.length;
+    const c = creds[idx];
+    await this.state.storage.put('credCursor', idx + 1);
+    const acc = byName.get(c.account);
+    if (acc) {
       try {
         await answerForLesson(this.env, cfg, c, acc, tried);
       } catch (e) {
@@ -1363,7 +1378,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v25-ua',
+        build: 'v26-sid',
         fast,
         answer: {
           enabled: aCfg.enabled,
@@ -1456,7 +1471,10 @@ export default {
         });
       }
       await writeAccounts(env, Array.from(byName.values()));
-      await record(env, `已更新账号：${incoming.map((a) => a.name || 'account').join(', ')}`);
+      await record(
+        env,
+        `已更新账号：${incoming.map((a) => `${a.name || 'account'} [${sidInfo(a.cookie)}]`).join(', ')}`,
+      );
       return json({ ok: true, count: byName.size });
     }
 
