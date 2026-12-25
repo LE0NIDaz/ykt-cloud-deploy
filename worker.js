@@ -1109,20 +1109,15 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOp
     const pd = (pj.data && pj.data.data) || pj.data || {};
     const slides = pd.slides || [];
     {
-      let nProb = 0;
-      let nOpen = 0;
-      let nNot = 0;
-      let nDone = 0;
+      const desc = [];
       for (const s of slides) {
         const pp = s && s.problem;
         if (!pp || !pp.problemId) continue;
-        nProb += 1;
         const g = aaProblemGate(pp, Date.now());
-        if (g.gate === 'open') nOpen += 1;
-        else if (g.gate === 'not-open') nNot += 1;
-        else if (g.gate === 'answered') nDone += 1;
+        const body = String(pp.body || '').replace(/\s+/g, ' ').slice(0, 26);
+        desc.push(`${String(pp.problemId).slice(-4)} type=${pp.problemType} ${g.gate} send=${pp.sendTime || 0} lim=${pp.limit ?? ''} body=${body}`);
       }
-      await record(env, `云端答题：${cred.account} 课件题数 ${nProb}（开题 ${nOpen}，未开 ${nNot}，已答 ${nDone}）`);
+      await record(env, `云端答题：${cred.account} 课件题 ${desc.join(' | ')}`);
     }
     if (!slides.length) {
       await record(env, `云端答题诊断：${account.name} 课件页数为 0 dataKeys=${Object.keys(pd).slice(0, 10).join(',')}`);
@@ -1582,7 +1577,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v38-hello',
+        build: 'v39-qinfo',
         fast,
         answer: {
           enabled: aCfg.enabled,
