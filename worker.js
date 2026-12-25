@@ -494,14 +494,9 @@ function mergeSetCookies(cookieHeader, res) {
 }
 
 function absorbAccountCookies(account, res) {
-  const before = account.cookie;
-  const merged = mergeSetCookies(before, res);
-  if (merged !== before) {
-    account.cookie = merged;
-    account.cookieUpdated = true;
-    account._cookieBeforeSid = sidInfo(before);
-    account._cookieNames = `${cookieNames(before)} => ${cookieNames(merged)}`;
-  }
+  // 暂时禁用：线上发现失效账号的 cookie 里 sessionid 被 Set-Cookie 合并清掉了，
+  // 先按 App 上传的原始 cookie 使用，避免再被响应里的过期 sessionid 覆盖。
+  return;
 }
 
 async function lessonsOn(host, account) {
@@ -1389,7 +1384,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v28-dedupe',
+        build: 'v29-noabsorb',
         fast,
         answer: {
           enabled: aCfg.enabled,
