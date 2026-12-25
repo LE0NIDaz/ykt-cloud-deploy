@@ -1588,7 +1588,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v41-soft',
+        build: 'v42-regerr',
         fast,
         answer: {
           enabled: aCfg.enabled,
@@ -1681,11 +1681,15 @@ export default {
           enc: null,
         });
       }
-      await writeAccounts(env, Array.from(byName.values()));
-      await record(
-        env,
-        `已更新账号：${incoming.map((a) => `${a.name || 'account'} [${sidInfo(a.cookie)}]`).join(', ')}`,
-      );
+      try {
+        await writeAccounts(env, Array.from(byName.values()));
+        await record(
+          env,
+          `已更新账号：${incoming.map((a) => `${a.name || 'account'} [${sidInfo(a.cookie)}]`).join(', ')}`,
+        );
+      } catch (e) {
+        return json({ ok: false, error: `register failed: ${String(e)}` }, 500);
+      }
       return json({ ok: true, count: byName.size });
     }
 
@@ -1767,8 +1771,12 @@ export default {
       }
       const name = body.name || '';
       const accounts = (await readAccounts(env)).filter((a) => a.name !== name);
-      await writeAccounts(env, accounts);
-      await record(env, `已删除账号：${name}`);
+      try {
+        await writeAccounts(env, accounts);
+        await record(env, `已删除账号：${name}`);
+      } catch (e) {
+        return json({ ok: false, error: `remove failed: ${String(e)}` }, 500);
+      }
       return json({ ok: true, count: accounts.length });
     }
 
