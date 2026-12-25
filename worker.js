@@ -616,7 +616,7 @@ async function saveSigned(env, name, set) {
   await env.YKT_KV.put(`signed:${name}`, JSON.stringify(Array.from(set).slice(-50)));
 }
 
-async function pollAll(env) {
+async function pollAll(env, cachedCreds = null) {
   const settings = await readSettings(env);
   if (settings.mode !== 'auto') return { signedCount: 0, failures: [], paused: true, ran: false };
   if (!inWindow(settings)) return { signedCount: 0, failures: [], outsideWindow: true, ran: false };
@@ -666,7 +666,37 @@ async function pollAll(env) {
       const skippedBefore = skipped.size;
       for (const lesson of lessons) {
         const lessonId = String(lesson.lessonId || lesson.id || '');
-        if (!lessonId || signed.has(lessonId)) continue;
+        if (!lessonId) continue;
+        if (signed.has(lessonId)) {
+          // 已经签过到：把之前的 bearer 继续带给云端答题；没有存档就再调一次签到接口拿 token（幂等）。
+          const prev = cachedCreds && cachedCreds[`${account.name}|${lessonId}`];
+          let cred = prev && prev.bearer ? prev : null;
+          if (!cred) {
+            try {
+              const again = await doCheckin(account, lessonId);
+              if (again && again.ok && again.bearer) {
+                cred = {
+                  bearer: again.bearer,
+                  lessonToken: again.lessonToken || '',
+                  at: Date.now(),
+                };
+              }
+            } catch {}
+          }
+          if (cred) {
+            signedInfo.push({
+              key: `${account.name}|${lessonId}`,
+              account: account.name,
+              domain: (prev && prev.domain) || account.domain || CANDIDATE_DOMAINS[0],
+              lessonId,
+              lessonName: lesson.courseName || (prev && prev.lessonName) || lessonId,
+              bearer: cred.bearer,
+              lessonToken: cred.lessonToken || '',
+              at: cred.at || Date.now(),
+            });
+          }
+          continue;
+        }
         if (wantedCourseIds) {
           const courseId = String(lesson.courseId || lesson.classroomId || '');
           if (!wantedCourseIds.has(courseId)) continue;
@@ -1065,7 +1095,13 @@ export class FastPoll {
     if (path === '/status') {
       const lastPoll = (await this.state.storage.get('lastPoll')) || 0;
       const alarm = await this.state.storage.getAlarm();
-      return new Response(JSON.stringify({ lastPoll, alarm }), {
+      let creds = 0;
+      try {
+        creds = JSON.parse((await this.state.storage.get('answerCreds')) || '[]').length;
+      } catch {
+        creds = 0;
+      }
+      return new Response(JSON.stringify({ lastPoll, alarm, creds }), {
         headers: { 'Content-Type': 'application/json' },
       });
     }
@@ -1148,8 +1184,18 @@ export class FastPoll {
 
   async alarm() {
     let result = null;
+    let cachedCreds = null;
     try {
-      result = await pollAll(this.env);
+      const rawCreds = await this.state.storage.get('answerCreds');
+      cachedCreds = {};
+      for (const c of JSON.parse(rawCreds || '[]')) {
+        if (c && c.key) cachedCreds[c.key] = c;
+      }
+    } catch {
+      cachedCreds = null;
+    }
+    try {
+      result = await pollAll(this.env, cachedCreds);
     } catch (e) {
       console.log('fast poll error', String(e));
       result = { failures: [String(e)] };
@@ -1262,7 +1308,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v16-clean',
+        build: 'v17-cred',
         fast,
         answer: {
           enabled: aCfg.enabled,
