@@ -1304,6 +1304,13 @@ export class FastPoll {
               if (typeof raw !== 'string') raw = new TextDecoder().decode(raw);
               const data = JSON.parse(raw);
               const op = data && data.op;
+              if (op === 'unlockproblem') {
+                const pr = data.problem || {};
+                const probid = pr.prob || pr.problemId || data.prob || '';
+                record(this.env, `WS 开题：${cred.account} prob=${probid} limit=${pr.limit ?? data.limit ?? ''} dt=${data.dt ?? pr.dt ?? ''}`).catch(() => {});
+              } else if (op === 'hello' && Array.isArray(data.unlockedproblem) && data.unlockedproblem.length) {
+                record(this.env, `WS hello 已开放：${cred.account} ${JSON.stringify(data.unlockedproblem).slice(0, 150)}`).catch(() => {});
+              }
               if (op === 'hello' || op === 'showpresentation' || op === 'slide' || op === 'slidenav') {
                 const pres =
                   data.presentation || data.pres || (data.slide && data.slide.pres) || aaPresFromTimeline(data.timeline);
@@ -1520,7 +1527,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v34-presstore',
+        build: 'v35-ws-unlock',
         fast,
         answer: {
           enabled: aCfg.enabled,
