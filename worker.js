@@ -99,7 +99,7 @@ const CLIENT_HEADERS = {
   version: '1.3.7',
 };
 
-function headers(cookie, domain, auth) {
+function headers(cookie, domain, auth, uid) {
   const host = domain || DEFAULT_DOMAIN;
   const h = {
     'User-Agent': UA,
@@ -111,6 +111,7 @@ function headers(cookie, domain, auth) {
     ...CLIENT_HEADERS,
   };
   if (auth) h.Authorization = `Bearer ${auth}`;
+  if (uid) h['x-uid'] = String(uid);
   return h;
 }
 
@@ -138,6 +139,7 @@ async function readAccounts(env) {
     if (!cookie) continue;
     accounts.push({
       name: item.name,
+      uid: item.uid || '',
       cookie,
       domain: item.domain || DEFAULT_DOMAIN,
       enc: item.enc || null,
@@ -153,9 +155,9 @@ async function writeAccounts(env, accounts) {
     if (!acc.cookie) continue;
     const domain = acc.domain || DEFAULT_DOMAIN;
     if (key) {
-      stored.push({ name: acc.name, domain, enc: await seal(key, acc.cookie) });
+      stored.push({ name: acc.name, uid: acc.uid || '', domain, enc: await seal(key, acc.cookie) });
     } else {
-      stored.push({ name: acc.name, domain, cookie: acc.cookie });
+      stored.push({ name: acc.name, uid: acc.uid || '', domain, cookie: acc.cookie });
     }
   }
   await env.YKT_KV.put('accounts', JSON.stringify(stored));
@@ -246,7 +248,7 @@ function activeTask(settings, nowMs) {
 async function fetchDynamicQrUrl(account, qrUrl) {
   try {
     const res = await fetch(qrUrl, {
-      headers: headers(account.cookie, account.domain, account.bearer),
+      headers: headers(account.cookie, account.domain, account.bearer, account.uid),
     });
     const text = await res.text();
     let code = null;
@@ -286,7 +288,7 @@ function isDynamicQrUrl(s) {
 async function scanLessonByQr(account, qrContent) {
   const res = await fetch(`https://${account.domain}/api/v3/app/scan`, {
     method: 'POST',
-    headers: headers(account.cookie, account.domain, account.bearer),
+    headers: headers(account.cookie, account.domain, account.bearer, account.uid),
     body: JSON.stringify({ scan_url: qrContent, url: qrContent }),
   });
   const data = await res.json().catch(() => ({}));
@@ -299,7 +301,7 @@ async function scanLessonByQr(account, qrContent) {
 async function verifyQrTicket(account, qrContent) {
   const res = await fetch(`https://${account.domain}/api/v3/app/qr-code/verify`, {
     method: 'POST',
-    headers: { ...headers(account.cookie, account.domain, account.bearer), 'X-App-Flow': 'v3' },
+    headers: { ...headers(account.cookie, account.domain, account.bearer, account.uid), 'X-App-Flow': 'v3' },
     body: JSON.stringify({ qrContent, qrTime: Date.now() }),
   });
   const data = await res.json().catch(() => ({}));
@@ -484,7 +486,7 @@ function absorbAccountCookies(account, res) {
 
 async function lessonsOn(host, account) {
   const res = await fetch(`https://${host}/api/v3/classroom/on-lesson`, {
-    headers: headers(account.cookie, host),
+    headers: headers(account.cookie, host, null, account.uid),
   });
   absorbAccountCookies(account, res);
   if (!res.ok) return { lessons: [], error: `HTTP ${res.status}` };
@@ -547,7 +549,7 @@ async function doCheckin(account, lessonId, ticket) {
   const host = account.domain || CANDIDATE_DOMAINS[0];
   const post = (source) => fetch(`https://${host}/api/v3/lesson/checkin`, {
     method: 'POST',
-    headers: headers(account.cookie, host),
+    headers: headers(account.cookie, host, null, account.uid),
     body: JSON.stringify({
       source,
       lessonId,
@@ -944,11 +946,11 @@ function aaProblemGate(p, now) {
 
 
 /// 取这堂课可用的课件列表：student/detail 5xx 是这个接口的已知毛病，退回 lesson-info。
-async function aaLessonPresentationList(env, host, cookie, bearer, accountName, lessonId) {
+async function aaLessonPresentationList(env, host, cookie, bearer, accountName, lessonId, uid) {
   const base = `https://${host}/api/v3/classroom-report/student`;
   const fetchJson = async (url, auth) => {
     try {
-      const res = await fetch(url, { headers: headers(cookie, host, auth) });
+      const res = await fetch(url, { headers: headers(cookie, host, auth, uid) });
       const txt = await res.text();
       let j = {};
       try {
@@ -981,6 +983,9 @@ async function aaLessonPresentationList(env, host, cookie, bearer, accountName, 
       }
       if (raw && raw.length) {
         await record(env, `云端答题诊断：${accountName} 课堂报告不可用（HTTP ${detail.status}），改用 lesson-info 取得 ${raw.length} 个课件`);
+      } else {
+        const keys = idd ? Object.keys(idd).slice(0, 10).join(',') : 'null';
+        await record(env, `云端答题诊断：${accountName} lesson-info HTTP ${info.status} code=${info.j.code ?? ''} ${info.j.msg || ''} keys=${keys}`);
       }
     }
   }
@@ -1006,7 +1011,7 @@ async function answerForLesson(env, cfg, cred, account, tried) {
   const cookie = account.cookie;
   const bearer = cred.bearer;
   if (!cookie || !bearer) return 0;
-  const presList = await aaLessonPresentationList(env, host, cookie, bearer, account.name, cred.lessonId);
+  const presList = await aaLessonPresentationList(env, host, cookie, bearer, account.name, cred.lessonId, account.uid);
   let presIds = presList.map((x) => x.id);
   const shownIds = presList.filter((x) => x.show).map((x) => x.id);
   if (shownIds.length) presIds = shownIds;
@@ -1020,7 +1025,7 @@ async function answerForLesson(env, cfg, cred, account, tried) {
     try {
       pr = await fetch(
         `https://${host}/api/v3/lesson/presentation/fetch?presentation_id=${encodeURIComponent(pid)}`,
-        { headers: headers(cookie, host, bearer) },
+        { headers: headers(cookie, host, bearer, account.uid) },
       );
       absorbAccountCookies(account, pr);
       if (!pr.ok) {
@@ -1352,7 +1357,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v19-report',
+        build: 'v20-uid',
         fast,
         answer: {
           enabled: aCfg.enabled,
@@ -1437,6 +1442,7 @@ export default {
         const name = item.name || 'account';
         byName.set(name, {
           name,
+          uid: item.uid || (byName.get(name) || {}).uid || '',
           cookie: item.cookie,
           domain: (item.domain || DEFAULT_DOMAIN).replace(/^https?:\/\//, '').replace(/\/.*$/, ''),
           enc: null,
