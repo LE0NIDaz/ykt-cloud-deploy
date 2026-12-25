@@ -98,6 +98,15 @@ const CLIENT_HEADERS = {
   version: '1.3.7',
 };
 
+function cookieNames(cookie) {
+  return String(cookie || '')
+    .split(';')
+    .map((x) => x.trim().split('=')[0])
+    .filter(Boolean)
+    .sort()
+    .join(',');
+}
+
 /// 只显示 sessionid 的前 6 位与长度，便于对比会话是否被服务端换过。
 function sidInfo(cookie) {
   const m = String(cookie || '').match(/(?:^|;\s*)sessionid=([^;]+)/i);
@@ -485,10 +494,13 @@ function mergeSetCookies(cookieHeader, res) {
 }
 
 function absorbAccountCookies(account, res) {
-  const merged = mergeSetCookies(account.cookie, res);
-  if (merged !== account.cookie) {
+  const before = account.cookie;
+  const merged = mergeSetCookies(before, res);
+  if (merged !== before) {
     account.cookie = merged;
     account.cookieUpdated = true;
+    account._cookieBeforeSid = sidInfo(before);
+    account._cookieNames = `${cookieNames(before)} => ${cookieNames(merged)}`;
   }
 }
 
@@ -786,8 +798,10 @@ async function pollAll(env, cachedCreds = null) {
     await writeAccounts(env, accounts);
     for (const a of accounts) {
       if (a.cookieUpdated) {
-        await record(env, `Cookie 已刷新：${a.name} [${sidInfo(a.cookie)}]`);
+        await record(env, `Cookie 变化：${a.name} [${a._cookieBeforeSid || '?'}] → [${sidInfo(a.cookie)}] names ${a._cookieNames || ''}`);
         delete a.cookieUpdated;
+        delete a._cookieBeforeSid;
+        delete a._cookieNames;
       }
       delete a.discovered;
     }
@@ -1007,10 +1021,7 @@ async function aaLessonPresentationList(env, host, cookie, bearer, accountName, 
       await record(env, `云端答题诊断：${accountName} lesson-info HTTP ${info.status} code=${info.j.code ?? ''} ${info.j.msg || ''} keys=${keys} body=${bodyHead}`);
     }
   }
-  if (!raw || !raw.length) {
-    await record(env, `云端答题诊断：${accountName} 取不到课件（报告 HTTP ${detail.status} ${detail.j.code || ''} ${detail.j.msg || ''}）`);
-    return [];
-  }
+  if (!raw || !raw.length) return [];
   return raw
     .map((x) => {
       if (x && typeof x === 'object') {
@@ -1378,7 +1389,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v26-sid',
+        build: 'v27-sid2',
         fast,
         answer: {
           enabled: aCfg.enabled,
@@ -1396,6 +1407,7 @@ export default {
           domain: a.domain || DEFAULT_DOMAIN,
           enabled: settings.accounts[a.name] !== false,
           hasUid: !!a.uid,
+          sid: sidInfo(a.cookie),
         })),
         events,
       });
