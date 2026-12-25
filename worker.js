@@ -513,6 +513,8 @@ async function lessonsOn(host, account) {
       courseId: String(x.courseId || x.course_id || ''),
       courseName: x.courseName || x.course_name || '',
       classroomId: String(x.classroomId || ''),
+      rawKeys: Object.keys(x || {}).join(','),
+      rawHead: JSON.stringify(x || {}).slice(0, 160),
     }));
   return { lessons, error: null };
 }
@@ -587,6 +589,8 @@ async function doCheckin(account, lessonId, ticket) {
     detail: res.ok ? (token ? '拿到 lessonToken' : `code=${data.code} ${data.msg || ''}`) : `HTTP ${res.status}`,
     bearer,
     lessonToken: token,
+    dataKeys: Object.keys((data && data.data) || {}).join(','),
+    dataHead: JSON.stringify((data && data.data) || {}).slice(0, 160),
   };
 }
 
@@ -749,6 +753,11 @@ async function pollAll(env, cachedCreds = null) {
             });
           }
           accountEvents.push(`${account.name} 已签到 ${lesson.courseName || lessonId}`);
+          if (lesson.rawKeys || result.dataKeys) {
+            accountEvents.push(
+              `诊断 ${account.name} on-lesson keys=${String(lesson.rawKeys || '').slice(0, 100)} | checkin keys=${String(result.dataKeys || '').slice(0, 100)}`,
+            );
+          }
         } else if (/50000|UNAUTHENTICATED/i.test(String(result.detail))) {
           failures.push(`${account.name} 签到失败：登录状态失效（50000），请在 App「云端签到」重新上传凭据`);
         } else {
@@ -1359,7 +1368,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v22-info',
+        build: 'v23-keys',
         fast,
         answer: {
           enabled: aCfg.enabled,
