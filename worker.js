@@ -1240,7 +1240,7 @@ export class FastPoll {
       const host = cred.domain || acc.domain || DEFAULT_DOMAIN;
       try {
         // Cloudflare 支持用 fetch + Upgrade: websocket 做出站 WebSocket 客户端。
-        const resp = await fetch(`wss://${host}/wsapp/`, {
+        const resp = await fetch(`https://${host}/wsapp/`, {
           headers: {
             Upgrade: 'websocket',
             cookie: acc.cookie,
@@ -1400,8 +1400,9 @@ export class FastPoll {
           delay = 60000;
         }
       } else {
+        // 没有时间表时也不要高频轮询：15 秒改成 60 秒，降低被平台判异常/踢会话的概率。
         streak = 0;
-        delay = 15000;
+        delay = 60000;
       }
     } else {
       streak = 0;
@@ -1409,7 +1410,7 @@ export class FastPoll {
     // 开启了云端答题且有已签到的课堂：4 秒一轮，及时抓新开的题。
     // 有签到失败时不加速，保留失败退避。
     const anyFailures = result && Array.isArray(result.failures) ? result.failures.length : 0;
-    if (answerActive && !anyFailures) delay = Math.min(delay, 4000);
+    if (answerActive && !anyFailures) delay = Math.min(delay, 15000);
     await this.state.storage.put('failStreak', streak);
     await this.state.storage.put('lastPoll', now);
     await this.state.storage.setAlarm(Date.now() + delay);
@@ -1463,7 +1464,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v30-ws',
+        build: 'v31-ws-https',
         fast,
         answer: {
           enabled: aCfg.enabled,
