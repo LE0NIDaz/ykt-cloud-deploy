@@ -1440,9 +1440,11 @@ export class FastPoll {
                   const wlim = Number(pr.limit ?? data.limit ?? 0);
                   this.recordEvent(`WS 开题：${cred.account} prob=${probid} limit=${pr.limit ?? data.limit ?? ''} dt=${data.dt ?? pr.dt ?? ''}`).catch(() => {});
                   this.markOpen(key, probid, wdt, wlim).catch(() => {});
+                  this.wakeSoon();
                 } else if (op === 'hello' && Array.isArray(data.unlockedproblem) && data.unlockedproblem.length) {
                   this.recordEvent(`WS hello 已开放：${cred.account} ${JSON.stringify(data.unlockedproblem).slice(0, 150)}`).catch(() => {});
                   for (const id of data.unlockedproblem) this.markOpen(key, String(id), 0, 0).catch(() => {});
+                  this.wakeSoon();
                 }
                 if (op === 'hello' || op === 'showpresentation' || op === 'slide' || op === 'slidenav') {
                   const pres =
@@ -1488,6 +1490,7 @@ export class FastPoll {
             if (pres) this._presentations.set(key, String(pres));
             if (Array.isArray(helloData.unlockedproblem)) {
               for (const id of helloData.unlockedproblem) await this.markOpen(key, String(id), 0, 0);
+              if (helloData.unlockedproblem.length) this.wakeSoon();
             }
           }
         } catch (e) {
@@ -1500,7 +1503,11 @@ export class FastPoll {
   }
 
   async answerTick() {
-    const cfg = await readAnswerConfig(this.env);
+    if (!this._answerCfgCache || Date.now() - (this._answerCfgCacheAt || 0) > 30000) {
+      this._answerCfgCache = await readAnswerConfig(this.env);
+      this._answerCfgCacheAt = Date.now();
+    }
+    const cfg = this._answerCfgCache;
     if (!cfg.enabled || !cfg.endpoint || !cfg.model || !cfg.apiKey) return false;
     const raw = await this.state.storage.get('answerCreds');
     let creds = [];
@@ -1512,7 +1519,11 @@ export class FastPoll {
     const now = Date.now();
     creds = creds.filter((c) => c && c.key && now - (c.at || 0) < 4 * 3600 * 1000);
     if (!creds.length) return false;
-    const accounts = await readAccounts(this.env);
+    if (!this._accountsCache || Date.now() - (this._accountsCacheAt || 0) > 30000) {
+      this._accountsCache = await readAccounts(this.env);
+      this._accountsCacheAt = Date.now();
+    }
+    const accounts = this._accountsCache;
     const byName = new Map(accounts.map((a) => [a.name, a]));
     await this.ensureSockets(creds, accounts);
     const tried = this._answerTried || (this._answerTried = new Map());
@@ -1561,32 +1572,39 @@ export class FastPoll {
 
   async alarm() {
     RECORD_SINK = (d) => this.recordEvent(d);
+    const t0 = Date.now();
     let result = null;
     let cachedCreds = null;
-    try {
-      const rawCreds = await this.state.storage.get('answerCreds');
-      cachedCreds = {};
-      for (const c of JSON.parse(rawCreds || '[]')) {
-        if (c && c.key) cachedCreds[c.key] = c;
-      }
-    } catch {
-      cachedCreds = null;
-    }
-    try {
-      result = await pollAll(this.env, cachedCreds);
-    } catch (e) {
-      console.log('fast poll error', String(e));
-      result = { failures: [String(e)] };
-    }
-    if (result && result.ran) {
+    const lastFullPoll = Number((await this.state.storage.get('lastFullPoll')) || 0);
+    const fastBefore = !!this._fastAnswer;
+    const runPoll = !fastBefore || t0 - lastFullPoll >= 15000;
+    if (runPoll) {
       try {
-        await this.syncCreds(result);
-      } catch (e) {
-        console.log('syncCreds error', String(e));
+        const rawCreds = await this.state.storage.get('answerCreds');
+        cachedCreds = {};
+        for (const c of JSON.parse(rawCreds || '[]')) {
+          if (c && c.key) cachedCreds[c.key] = c;
+        }
+      } catch {
+        cachedCreds = null;
       }
+      try {
+        result = await pollAll(this.env, cachedCreds);
+      } catch (e) {
+        console.log('fast poll error', String(e));
+        result = { failures: [String(e)] };
+      }
+      if (result && result.ran) {
+        try {
+          await this.syncCreds(result);
+        } catch (e) {
+          console.log('syncCreds error', String(e));
+        }
+      }
+      await this.state.storage.put('lastFullPoll', t0);
     }
     let answerActive = false;
-    if (result && result.ran) {
+    if ((runPoll && result && result.ran) || fastBefore) {
       try {
         answerActive = await this.answerTick();
       } catch (e) {
@@ -1594,7 +1612,11 @@ export class FastPoll {
         this.recordEvent(`答题异常：${String(e).slice(0, 140)}`).catch(() => {});
       }
     }
-    const settings = await readSettings(this.env);
+    if (!this._settingsCache || t0 - (this._settingsCacheAt || 0) > 30000) {
+      this._settingsCache = await readSettings(this.env);
+      this._settingsCacheAt = t0;
+    }
+    const settings = this._settingsCache;
     const now = Date.now();
     const failStreak = Number((await this.state.storage.get('failStreak')) || 0);
     let lastSigned = Number((await this.state.storage.get('lastSigned')) || 0);
@@ -1606,7 +1628,6 @@ export class FastPoll {
         if (task && !task.__none) {
           const failures = result && Array.isArray(result.failures) ? result.failures : [];
           if (failures.length) {
-            // 连续失败（大概率是登录态失效/接口限流）时指数退避，别把账号打废。
             streak = Math.min(streak + 1, 5);
             delay = Math.min(60000, 2000 * Math.pow(2, streak));
           } else {
@@ -1617,28 +1638,35 @@ export class FastPoll {
             lastSigned = now;
             await this.state.storage.put('lastSigned', lastSigned);
           }
-          // 本轮已经签上：后面 10 分钟内降到 15 秒，减少持续请求。
           if (lastSigned && now - lastSigned < 10 * 60 * 1000) delay = Math.max(delay, 15000);
         } else {
           streak = 0;
           delay = 60000;
         }
       } else {
-        // 没有时间表时也不要高频轮询：15 秒改成 60 秒，降低被平台判异常/踢会话的概率。
         streak = 0;
         delay = 60000;
       }
     } else {
       streak = 0;
     }
-    // 开启了云端答题且有已签到的课堂：4 秒一轮，及时抓新开的题。
-    // 有签到失败时不加速，保留失败退避。
+    // 有已签到课堂且课件里有题目：答题轮询加快到 4 秒；pollAll（on-lesson）仍保持 15 秒一次。
     const anyFailures = result && Array.isArray(result.failures) ? result.failures.length : 0;
-    if (answerActive && !anyFailures) delay = Math.min(delay, 15000);
+    this._fastAnswer = !!(answerActive && !anyFailures);
+    if (this._fastAnswer) delay = Math.min(delay, 4000);
     await this.state.storage.put('failStreak', streak);
     await this.state.storage.put('lastPoll', now);
     await this.state.storage.setAlarm(Date.now() + delay);
     RECORD_SINK = null;
+  }
+
+  // WS 收到开题后尽快唤醒答题（不必等下一个几秒后的闹钟）。
+  wakeSoon() {
+    try {
+      this.state.storage.getAlarm().then((a) => {
+        if (a == null || a > Date.now() + 1000) return this.state.storage.setAlarm(Date.now() + 800);
+      }).catch(() => {});
+    } catch {}
   }
 }
 
@@ -1685,7 +1713,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v44-dostore',
+        build: 'v45-fast',
         fast,
         answer: {
           enabled: aCfg.enabled,
