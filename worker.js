@@ -417,11 +417,11 @@ async function record(env, detail) {
   } catch {
     events = [];
   }
-  // 同一条消息 30 分钟内只记一次：cookie 过期时每分钟都会失败，
-  // 不限流的话一天能写爆 KV 免费额度（1000 次写/天）。
-  const top = events[0];
-  if (top && top.detail === detail) {
-    const age = Date.now() - Date.parse(top.time || 0);
+  // 同一条消息 30 分钟内只记一次（在最近 20 条里查重，不只看最顶那条，
+  // 否则两种消息交替出现时会互相把对方顶掉，导致重复刷屏）。
+  const dup = events.find((e) => e && e.detail === detail);
+  if (dup) {
+    const age = Date.now() - Date.parse(dup.time || 0);
     if (Number.isFinite(age) && age < 30 * 60 * 1000) return;
   }
   events.unshift({ time: new Date().toISOString(), detail });
@@ -440,9 +440,9 @@ async function recordMany(env, details) {
   }
   let changed = false;
   for (const detail of list) {
-    const top = events[0];
-    if (top && top.detail === detail) {
-      const age = Date.now() - Date.parse(top.time || 0);
+    const dup = events.find((e) => e && e.detail === detail);
+    if (dup) {
+      const age = Date.now() - Date.parse(dup.time || 0);
       if (Number.isFinite(age) && age < 30 * 60 * 1000) continue;
     }
     events.unshift({ time: new Date().toISOString(), detail });
@@ -1389,7 +1389,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v27-sid2',
+        build: 'v28-dedupe',
         fast,
         answer: {
           enabled: aCfg.enabled,
