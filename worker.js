@@ -766,7 +766,7 @@ async function pollAll(env, cachedCreds = null) {
     signedCount += r.accountSigned;
     events.push(...r.accountEvents);
   }
-  if (failures.length) events.push(failures.slice(0, 3).join('；'));
+  if (failures.length) events.push(failures.slice().sort().slice(0, 3).join('；'));
   // 并发期间先把事件收齐，最后一次性写入，避免 KV 读改写互相覆盖。
   if (events.length) await recordMany(env, events);
   // 探测到正确站点后回写，避免每次轮询都重新试一遍
