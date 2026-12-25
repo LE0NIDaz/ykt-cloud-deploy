@@ -409,7 +409,9 @@ async function signAllWithQr(env, qrContent) {
 
 
 
-async function record(env, detail) {
+let RECORD_SINK = null; // DO alarm 内记录事件时直接写 DO storage，避免自己 fetch 自己
+
+async function recordKv(env, detail) {
   const raw = await env.YKT_KV.get('events');
   let events = [];
   try {
@@ -417,8 +419,6 @@ async function record(env, detail) {
   } catch {
     events = [];
   }
-  // 同一条消息 30 分钟内只记一次（在最近 20 条里查重，不只看最顶那条，
-  // 否则两种消息交替出现时会互相把对方顶掉，导致重复刷屏）。
   const dup = events.find((e) => e && e.detail === detail);
   if (dup) {
     const age = Date.now() - Date.parse(dup.time || 0);
@@ -428,7 +428,7 @@ async function record(env, detail) {
   await env.YKT_KV.put('events', JSON.stringify(events.slice(0, 20)));
 }
 
-async function recordMany(env, details) {
+async function recordManyKv(env, details) {
   const list = (details || []).filter(Boolean);
   if (!list.length) return;
   const raw = await env.YKT_KV.get('events');
@@ -449,6 +449,54 @@ async function recordMany(env, details) {
     changed = true;
   }
   if (changed) await env.YKT_KV.put('events', JSON.stringify(events.slice(0, 20)));
+}
+
+function fastStub(env) {
+  if (!env || !env.FAST_POLL) return null;
+  try {
+    return env.FAST_POLL.get(env.FAST_POLL.idFromName('global'));
+  } catch {
+    return null;
+  }
+}
+
+async function record(env, detail) {
+  if (typeof RECORD_SINK === 'function') {
+    try {
+      return await RECORD_SINK(detail);
+    } catch {}
+  }
+  const stub = fastStub(env);
+  if (!stub) return recordKv(env, detail);
+  try {
+    await stub.fetch('https://fast.kick/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ details: [detail] }),
+    });
+  } catch {}
+}
+
+async function recordMany(env, details) {
+  const list = (details || []).filter(Boolean);
+  if (!list.length) return;
+  if (typeof RECORD_SINK === 'function') {
+    for (const d of list) {
+      try {
+        await RECORD_SINK(d);
+      } catch {}
+    }
+    return;
+  }
+  const stub = fastStub(env);
+  if (!stub) return recordManyKv(env, list);
+  try {
+    await stub.fetch('https://fast.kick/event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ details: list }),
+    });
+  } catch {}
 }
 
 // ---------------------------------------------------------------- 雨课堂
@@ -1065,7 +1113,7 @@ async function aaLessonPresentationList(env, host, cookie, bearer, accountName, 
     .filter((x) => x.id);
 }
 
-async function answerForLesson(env, cfg, cred, account, tried) {
+async function answerForLesson(env, cfg, cred, account, tried, store, stats) {
   const host = cred.domain || account.domain || DEFAULT_DOMAIN;
   const cookie = account.cookie;
   const bearer = cred.bearer;
@@ -1074,10 +1122,10 @@ async function answerForLesson(env, cfg, cred, account, tried) {
   let presIds = presList.map((x) => x.id);
   const shownIds = presList.filter((x) => x.show).map((x) => x.id);
   if (shownIds.length) presIds = shownIds;
-  return answerPresentations(env, cfg, cred, account, tried, presIds);
+  return answerPresentations(env, cfg, cred, account, tried, presIds, null, store, stats);
 }
 
-async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOpen = null) {
+async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOpen = null, store = null, stats = null) {
   if (!presIds || !presIds.length) return 0;
   const host = cred.domain || account.domain || DEFAULT_DOMAIN;
   const cookie = account.cookie;
@@ -1113,6 +1161,7 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOp
     }
     const pd = (pj.data && pj.data.data) || pj.data || {};
     const slides = pd.slides || [];
+    if (stats && slides.some((s) => s && s.problem && s.problem.problemId)) stats.hasProblem = true;
     if (!slides.length) {
       await record(env, `云端答题诊断：${account.name} 课件页数为 0 dataKeys=${Object.keys(pd).slice(0, 10).join(',')}`);
     }
@@ -1140,27 +1189,24 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOp
         if (cfg.prefetch === false) continue;
         if (prefetchBudget <= 0) continue;
         if (tried.has('pre|' + preKey)) continue;
-        if (await env.YKT_KV.get(preKey)) continue;
+        if (!store || (await store.get(preKey))) continue;
         prefetchBudget -= 1;
         tried.set('pre|' + preKey, now);
         const preAns = await aaAskAi(env, cfg, p, gate.type);
         if (preAns) {
-          await env.YKT_KV.put(preKey, JSON.stringify({ ...preAns, type: gate.type }), { expirationTtl: 21600 });
+          await store.put(preKey, { ...preAns, type: gate.type }, 21600 * 1000);
           prefetched += 1;
         }
         continue;
       }
       const ansKey = `ans:${cred.account}:${cred.lessonId}:${p.problemId}`;
       if (tried.has(ansKey)) continue;
-      if (await env.YKT_KV.get(ansKey)) continue;
+      if (!store || (await store.get(ansKey))) continue;
       let ans = null;
       try {
-        const rawPre = await env.YKT_KV.get(preKey);
-        if (rawPre) {
-          const cached = JSON.parse(rawPre);
-          if (cached && cached.value != null && Number(cached.type) === gate.type) {
-            ans = { value: cached.value, summary: cached.summary || '' };
-          }
+        const cached = store ? await store.get(preKey) : null;
+        if (cached && cached.value != null && Number(cached.type) === gate.type) {
+          ans = { value: cached.value, summary: cached.summary || '' };
         }
       } catch {}
       if (!ans) ans = await aaAskAi(env, cfg, p, gate.type);
@@ -1184,7 +1230,7 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOp
         } catch {}
         if (sr.ok && (sj.code === 0 || sj.code == null)) {
           submitted += 1;
-          await env.YKT_KV.put(ansKey, '1', { expirationTtl: 6 * 3600 });
+          if (store) await store.put(ansKey, '1', 6 * 3600 * 1000);
           await record(env, `云端答题：${cred.account} 已提交 ${cred.lessonName || cred.lessonId} ${ans.summary}`);
         } else {
           await record(env, `云端答题失败：${cred.account} 题目 ${p.problemId} code=${sj.code || '?'} ${sj.msg || ''}`);
@@ -1219,6 +1265,19 @@ export class FastPoll {
       await this.ensureAlarm();
       return new Response('ok');
     }
+    if (path === '/event') {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {}
+      const list = Array.isArray(body.details) ? body.details : [];
+      for (const d of list) await this.recordEvent(String(d));
+      return new Response('ok');
+    }
+    if (path === '/events/clear') {
+      await this.state.storage.put('events', '[]');
+      return new Response('ok');
+    }
     if (path === '/status') {
       const lastPoll = (await this.state.storage.get('lastPoll')) || 0;
       const alarm = await this.state.storage.getAlarm();
@@ -1228,11 +1287,59 @@ export class FastPoll {
       } catch {
         creds = 0;
       }
-      return new Response(JSON.stringify({ lastPoll, alarm, creds }), {
+      let events = [];
+      try {
+        events = JSON.parse((await this.state.storage.get('events')) || '[]');
+      } catch {
+        events = [];
+      }
+      return new Response(JSON.stringify({ lastPoll, alarm, creds, events }), {
         headers: { 'Content-Type': 'application/json' },
       });
     }
     return new Response('not found', { status: 404 });
+  }
+
+  // DO 存储里的事件：和原来 KV 版同样的 30 分钟去重 + 最多 20 条。
+  async recordEvent(detail) {
+    const raw = await this.state.storage.get('events');
+    let events = [];
+    try {
+      events = JSON.parse(raw || '[]');
+    } catch {
+      events = [];
+    }
+    if (!Array.isArray(events)) events = [];
+    const dup = events.find((e) => e && e.detail === detail);
+    if (dup) {
+      const age = Date.now() - Date.parse(dup.time || 0);
+      if (Number.isFinite(age) && age < 30 * 60 * 1000) return;
+    }
+    events.unshift({ time: new Date().toISOString(), detail });
+    await this.state.storage.put('events', JSON.stringify(events.slice(0, 20)));
+  }
+
+  // 提前分析/已答标记等缓存：从 KV 挪到 DO storage（带时间戳，读取时判断 6 小时过期）。
+  cacheStore() {
+    const st = this.state.storage;
+    const get = async (key, ttlMs = 6 * 3600 * 1000) => {
+      const raw = await st.get(key);
+      if (raw == null) return null;
+      try {
+        const o = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (o && typeof o === 'object' && 'at' in o) {
+          if (Date.now() - Number(o.at) > Number(o.ttl || ttlMs)) return null;
+          return o.v ?? null;
+        }
+        return o;
+      } catch {
+        return raw;
+      }
+    };
+    const put = async (key, value, ttlMs = 6 * 3600 * 1000) => {
+      await st.put(key, JSON.stringify({ at: Date.now(), ttl: ttlMs, v: value }));
+    };
+    return { get, put };
   }
 
   async ensureAlarm() {
@@ -1331,10 +1438,10 @@ export class FastPoll {
                   const probid = String(pr.prob || pr.problemId || data.prob || '');
                   const wdt = Number(data.dt ?? pr.dt ?? 0);
                   const wlim = Number(pr.limit ?? data.limit ?? 0);
-                  record(this.env, `WS 开题：${cred.account} prob=${probid} limit=${pr.limit ?? data.limit ?? ''} dt=${data.dt ?? pr.dt ?? ''}`).catch(() => {});
+                  this.recordEvent(`WS 开题：${cred.account} prob=${probid} limit=${pr.limit ?? data.limit ?? ''} dt=${data.dt ?? pr.dt ?? ''}`).catch(() => {});
                   this.markOpen(key, probid, wdt, wlim).catch(() => {});
                 } else if (op === 'hello' && Array.isArray(data.unlockedproblem) && data.unlockedproblem.length) {
-                  record(this.env, `WS hello 已开放：${cred.account} ${JSON.stringify(data.unlockedproblem).slice(0, 150)}`).catch(() => {});
+                  this.recordEvent(`WS hello 已开放：${cred.account} ${JSON.stringify(data.unlockedproblem).slice(0, 150)}`).catch(() => {});
                   for (const id of data.unlockedproblem) this.markOpen(key, String(id), 0, 0).catch(() => {});
                 }
                 if (op === 'hello' || op === 'showpresentation' || op === 'slide' || op === 'slidenav') {
@@ -1345,7 +1452,7 @@ export class FastPoll {
                     if (this._presentations.get(key) !== s) {
                       this._presentations.set(key, s);
                       this.state.storage.put('wsPres:' + key, s).catch(() => {});
-                      record(this.env, `WS 课件：${cred.account} ${cred.lessonName || cred.lessonId} → ${s}`).catch(() => {});
+                      this.recordEvent(`WS 课件：${cred.account} ${cred.lessonName || cred.lessonId} → ${s}`).catch(() => {});
                     }
                   }
                 }
@@ -1385,7 +1492,7 @@ export class FastPoll {
           }
         } catch (e) {
           console.log('ws connect error', String(e));
-          record(this.env, `WS 连接失败：${cred.account} ${String(e).slice(0, 80)}`).catch(() => {});
+          this.recordEvent(`WS 连接失败：${cred.account} ${String(e).slice(0, 80)}`).catch(() => {});
         }
       })());
     }
@@ -1418,6 +1525,8 @@ export class FastPoll {
       this._answerTriedAt = nowMs;
     }
     // 账号之间并发处理，避免轮转导致每个账号要等好几轮才答一次。
+    const store = this.cacheStore();
+    const stats = { hasProblem: false };
     await Promise.all(
       creds.map(async (c) => {
         const acc = byName.get(c.account);
@@ -1432,13 +1541,13 @@ export class FastPoll {
             } catch {
               wsOpen = {};
             }
-            await answerPresentations(this.env, cfg, c, acc, tried, [wsPres], wsOpen);
+            await answerPresentations(this.env, cfg, c, acc, tried, [wsPres], wsOpen, store, stats);
           } else {
-            await answerForLesson(this.env, cfg, c, acc, tried);
+            await answerForLesson(this.env, cfg, c, acc, tried, store, stats);
           }
         } catch (e) {
           console.log('answer lesson error', String(e));
-          record(this.env, `答题异常：${c.account} ${String(e).slice(0, 140)}`).catch(() => {});
+          this.recordEvent(`答题异常：${c.account} ${String(e).slice(0, 140)}`).catch(() => {});
         }
       }),
     );
@@ -1446,10 +1555,12 @@ export class FastPoll {
       await writeAccounts(this.env, accounts);
       for (const a of accounts) delete a.cookieUpdated;
     }
-    return true;
+    // 有课签到了但课件里没有题目：返回 false，保持普通 60 秒轮询，不进入答题加速。
+    return stats.hasProblem;
   }
 
   async alarm() {
+    RECORD_SINK = (d) => this.recordEvent(d);
     let result = null;
     let cachedCreds = null;
     try {
@@ -1480,7 +1591,7 @@ export class FastPoll {
         answerActive = await this.answerTick();
       } catch (e) {
         console.log('answerTick error', String(e));
-        record(this.env, `答题异常：${String(e).slice(0, 140)}`).catch(() => {});
+        this.recordEvent(`答题异常：${String(e).slice(0, 140)}`).catch(() => {});
       }
     }
     const settings = await readSettings(this.env);
@@ -1527,6 +1638,7 @@ export class FastPoll {
     await this.state.storage.put('failStreak', streak);
     await this.state.storage.put('lastPoll', now);
     await this.state.storage.setAlarm(Date.now() + delay);
+    RECORD_SINK = null;
   }
 }
 
@@ -1555,11 +1667,6 @@ export default {
     if (url.pathname === '/api/status') {
       const accounts = await readAccounts(env);
       let events = [];
-      try {
-        events = JSON.parse((await env.YKT_KV.get('events')) || '[]');
-      } catch {
-        events = [];
-      }
       const settings = await readSettings(env);
       const aCfg = await readAnswerConfig(env);
       let fast = null;
@@ -1568,6 +1675,7 @@ export default {
           const stub = env.FAST_POLL.get(env.FAST_POLL.idFromName('global'));
           const res = await stub.fetch('https://fast.kick/status');
           fast = await res.json();
+          if (Array.isArray(fast.events)) events = fast.events;
         } catch (e) {
           fast = { error: String(e) };
         }
@@ -1577,7 +1685,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v43-lowwrite',
+        build: 'v44-dostore',
         fast,
         answer: {
           enabled: aCfg.enabled,
@@ -1747,7 +1855,14 @@ export default {
     }
 
     if (url.pathname === '/api/events/clear' && request.method === 'POST') {
-      await env.YKT_KV.put('events', '[]');
+      const stub = fastStub(env);
+      if (stub) {
+        try {
+          await stub.fetch('https://fast.kick/events/clear', { method: 'POST' });
+        } catch {}
+      } else {
+        await env.YKT_KV.put('events', '[]');
+      }
       return json({ ok: true });
     }
 
