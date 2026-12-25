@@ -12,9 +12,8 @@
 
 // 注意：正在上课的列表用 on-lesson（和 App 一致）。
 // on-lesson-upcoming-exam 是预告/考试场景，拿它的 id 去 checkin 会被判 50070。
-const UA =
-  'Mozilla/5.0 (Linux; Android 14; Pixel 6) AppleWebKit/537.36 ' +
-  '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 RainClassroom/6.6.0';
+// 和 App 的 RainHeaders.userAgent 默认值逐字一致；UA 改变了服务端可能把会话判为异常。
+const UA = 'Android';
 
 const DEFAULT_DOMAIN = 'www.yuketang.cn';
 
@@ -103,6 +102,7 @@ function headers(cookie, domain, auth, uid) {
   const host = domain || DEFAULT_DOMAIN;
   const h = {
     'User-Agent': UA,
+    uuid: '',
     Cookie: cookie,
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -689,9 +689,6 @@ async function pollAll(env, cachedCreds = null) {
               }
             } catch {}
           }
-          if (cred && lesson.rawKeys) {
-            accountEvents.push(`诊断 ${account.name} 已签到课 keys=${String(lesson.rawKeys || '').slice(0, 120)}`);
-          }
           if (cred) {
             signedInfo.push({
               key: `${account.name}|${lessonId}`,
@@ -756,11 +753,6 @@ async function pollAll(env, cachedCreds = null) {
             });
           }
           accountEvents.push(`${account.name} 已签到 ${lesson.courseName || lessonId}`);
-          if (lesson.rawKeys || result.dataKeys) {
-            accountEvents.push(
-              `诊断 ${account.name} on-lesson keys=${String(lesson.rawKeys || '').slice(0, 100)} | checkin keys=${String(result.dataKeys || '').slice(0, 100)}`,
-            );
-          }
         } else if (/50000|UNAUTHENTICATED/i.test(String(result.detail))) {
           failures.push(`${account.name} 签到失败：登录状态失效（50000），请在 App「云端签到」重新上传凭据`);
         } else {
@@ -1371,7 +1363,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v24-keys2',
+        build: 'v25-ua',
         fast,
         answer: {
           enabled: aCfg.enabled,
