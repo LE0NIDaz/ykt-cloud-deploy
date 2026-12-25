@@ -1074,6 +1074,10 @@ async function answerForLesson(env, cfg, cred, account, tried) {
 
 async function answerPresentations(env, cfg, cred, account, tried, presIds) {
   if (!presIds || !presIds.length) return 0;
+  const host = cred.domain || account.domain || DEFAULT_DOMAIN;
+  const cookie = account.cookie;
+  const bearer = cred.bearer;
+  if (!cookie || !bearer) return 0;
   let submitted = 0;
   let prefetched = 0;
   let prefetchBudget = 3;
@@ -1501,7 +1505,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v32-ai-diag',
+        build: 'v33-fix',
         fast,
         answer: {
           enabled: aCfg.enabled,
