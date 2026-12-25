@@ -1272,6 +1272,7 @@ export class FastPoll {
     if (!this._sockets) this._sockets = new Map();
     if (!this._presentations) this._presentations = new Map();
     const byName = new Map(accounts.map((a) => [a.name, a]));
+    const jobs = [];
     for (const cred of creds) {
       const acc = byName.get(cred.account);
       if (!acc || !acc.cookie || !cred.lessonToken || !acc.uid) continue;
@@ -1279,54 +1280,67 @@ export class FastPoll {
       const existing = this._sockets.get(key);
       if (existing && (existing.readyState === 0 || existing.readyState === 1)) continue;
       const host = cred.domain || acc.domain || DEFAULT_DOMAIN;
-      try {
-        // Cloudflare 支持用 fetch + Upgrade: websocket 做出站 WebSocket 客户端。
-        const resp = await fetch(`https://${host}/wsapp/`, {
-          headers: {
-            Upgrade: 'websocket',
-            cookie: acc.cookie,
-            'user-agent': UA,
-            origin: `https://${host}`,
-          },
-        });
-        const ws = resp.webSocket;
-        if (!ws) continue;
-        ws.accept();
-        this._sockets.set(key, ws);
-        ws.addEventListener('message', (ev) => {
-          try {
-            let raw = ev.data;
-            if (typeof raw !== 'string') raw = new TextDecoder().decode(raw);
-            const data = JSON.parse(raw);
-            const op = data && data.op;
-            if (op === 'hello' || op === 'showpresentation' || op === 'slide' || op === 'slidenav') {
-              const pres =
-                data.presentation || data.pres || (data.slide && data.slide.pres) || aaPresFromTimeline(data.timeline);
-              if (pres) {
-                const s = String(pres);
-                if (this._presentations.get(key) !== s) {
-                  this._presentations.set(key, s);
-                  record(this.env, `WS 课件：${cred.account} ${cred.lessonName || cred.lessonId} → ${s}`).catch(() => {});
+      jobs.push((async () => {
+        try {
+          const resp = await fetch(`https://${host}/wsapp/`, {
+            headers: {
+              Upgrade: 'websocket',
+              cookie: acc.cookie,
+              'user-agent': UA,
+              origin: `https://${host}`,
+            },
+          });
+          const ws = resp.webSocket;
+          if (!ws) return;
+          ws.accept();
+          this._sockets.set(key, ws);
+          let resolvePres = null;
+          const gotPres = new Promise((resolve) => {
+            resolvePres = resolve;
+          });
+          ws.addEventListener('message', (ev) => {
+            try {
+              let raw = ev.data;
+              if (typeof raw !== 'string') raw = new TextDecoder().decode(raw);
+              const data = JSON.parse(raw);
+              const op = data && data.op;
+              if (op === 'hello' || op === 'showpresentation' || op === 'slide' || op === 'slidenav') {
+                const pres =
+                  data.presentation || data.pres || (data.slide && data.slide.pres) || aaPresFromTimeline(data.timeline);
+                if (pres) {
+                  const s = String(pres);
+                  if (this._presentations.get(key) !== s) {
+                    this._presentations.set(key, s);
+                    this.state.storage.put('wsPres:' + key, s).catch(() => {});
+                    record(this.env, `WS 课件：${cred.account} ${cred.lessonName || cred.lessonId} → ${s}`).catch(() => {});
+                  }
+                  if (resolvePres) {
+                    const r = resolvePres;
+                    resolvePres = null;
+                    r(s);
+                  }
                 }
               }
-            }
-          } catch {}
-        });
-        ws.addEventListener('close', () => {
-          if (this._sockets.get(key) === ws) this._sockets.delete(key);
-        });
-        ws.send(JSON.stringify({
-          op: 'hello',
-          userid: String(acc.uid),
-          role: 'student',
-          auth: cred.lessonToken,
-          lessonid: cred.lessonId,
-        }));
-      } catch (e) {
-        console.log('ws connect error', String(e));
-        record(this.env, `WS 连接失败：${cred.account} ${String(e).slice(0, 80)}`).catch(() => {});
-      }
+            } catch {}
+          });
+          ws.addEventListener('close', () => {
+            if (this._sockets.get(key) === ws) this._sockets.delete(key);
+          });
+          ws.send(JSON.stringify({
+            op: 'hello',
+            userid: String(acc.uid),
+            role: 'student',
+            auth: cred.lessonToken,
+            lessonid: cred.lessonId,
+          }));
+          await Promise.race([gotPres, new Promise((resolve) => setTimeout(resolve, 3000))]);
+        } catch (e) {
+          console.log('ws connect error', String(e));
+          record(this.env, `WS 连接失败：${cred.account} ${String(e).slice(0, 80)}`).catch(() => {});
+        }
+      })());
     }
+    await Promise.all(jobs);
   }
 
   async answerTick() {
@@ -1361,7 +1375,8 @@ export class FastPoll {
     const acc = byName.get(c.account);
     if (acc) {
       try {
-        const wsPres = (this._presentations && this._presentations.get(c.key)) || '';
+        let wsPres = (this._presentations && this._presentations.get(c.key)) || '';
+        if (!wsPres) wsPres = String((await this.state.storage.get('wsPres:' + c.key)) || '');
         if (wsPres) {
           await answerPresentations(this.env, cfg, c, acc, tried, [wsPres]);
         } else {
@@ -1505,7 +1520,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v33-fix',
+        build: 'v34-presstore',
         fast,
         answer: {
           enabled: aCfg.enabled,
