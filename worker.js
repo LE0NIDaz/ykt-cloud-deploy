@@ -943,50 +943,73 @@ function aaProblemGate(p, now) {
 }
 
 
+/// 取这堂课可用的课件列表：student/detail 5xx 是这个接口的已知毛病，退回 lesson-info。
+async function aaLessonPresentationList(env, host, cookie, bearer, accountName, lessonId) {
+  const base = `https://${host}/api/v3/classroom-report/student`;
+  const fetchJson = async (url, auth) => {
+    try {
+      const res = await fetch(url, { headers: headers(cookie, host, auth) });
+      const txt = await res.text();
+      let j = {};
+      try {
+        j = JSON.parse(txt);
+      } catch {}
+      return { ok: res.ok, status: res.status, j };
+    } catch (e) {
+      return { ok: false, status: 0, j: {}, error: String(e) };
+    }
+  };
+  const detail = await fetchJson(
+    `${base}/detail?lesson_id=${encodeURIComponent(lessonId)}&front_time=${Date.now()}`,
+    '',
+  );
+  const rd = detail.j && detail.j.data && typeof detail.j.data === 'object' ? detail.j.data : null;
+  let raw = rd && Array.isArray(rd.presentation) ? rd.presentation : null;
+  const detailBad =
+    !detail.ok || (detail.j.code != null && detail.j.code !== 0) || !raw || !raw.length;
+  if (detailBad) {
+    const info = await fetchJson(
+      `${base}/lesson-info?lesson_id=${encodeURIComponent(lessonId)}&front_time=${Date.now()}`,
+      '',
+    );
+    const idd = info.j && info.j.data && typeof info.j.data === 'object' ? info.j.data : null;
+    if (info.ok && (info.j.code == null || info.j.code === 0) && idd) {
+      if (Array.isArray(idd.presentation) && idd.presentation.length) {
+        raw = idd.presentation;
+      } else if (Array.isArray(idd.presentationIds) && idd.presentationIds.length) {
+        raw = idd.presentationIds;
+      }
+      if (raw && raw.length) {
+        await record(env, `云端答题诊断：${accountName} 课堂报告不可用（HTTP ${detail.status}），改用 lesson-info 取得 ${raw.length} 个课件`);
+      }
+    }
+  }
+  if (!raw || !raw.length) {
+    await record(env, `云端答题诊断：${accountName} 取不到课件（报告 HTTP ${detail.status} ${detail.j.code || ''} ${detail.j.msg || ''}）`);
+    return [];
+  }
+  return raw
+    .map((x) => {
+      if (x && typeof x === 'object') {
+        return {
+          id: String(x.presentationId || x.presentation_id || ''),
+          show: x.showPresentation === true,
+        };
+      }
+      return { id: String(x || ''), show: false };
+    })
+    .filter((x) => x.id);
+}
+
 async function answerForLesson(env, cfg, cred, account, tried) {
   const host = cred.domain || account.domain || DEFAULT_DOMAIN;
   const cookie = account.cookie;
   const bearer = cred.bearer;
   if (!cookie || !bearer) return 0;
-  let rr;
-  try {
-    rr = await fetch(
-      `https://${host}/api/v3/classroom-report/student/detail?lesson_id=${encodeURIComponent(cred.lessonId)}&front_time=${Date.now()}`,
-      { headers: headers(cookie, host) },
-    );
-    absorbAccountCookies(account, rr);
-    if (!rr.ok) {
-      await record(env, `云端答题诊断：${account.name} 课堂报告 HTTP ${rr.status}`);
-      return 0;
-    }
-  } catch (e) {
-    await record(env, `云端答题诊断：${account.name} 课堂报告异常 ${String(e).slice(0, 80)}`);
-    return 0;
-  }
-  let rj = {};
-  try {
-    rj = await rr.json();
-  } catch {
-    return 0;
-  }
-  if (rj.code != null && rj.code !== 0) {
-    await record(env, `云端答题诊断：${account.name} 课堂报告 code=${rj.code} ${rj.msg || ''}`);
-    return 0;
-  }
-  const rd = (rj && rj.data) || {};
-  const rawPres = Array.isArray(rd.presentation) ? rd.presentation : [];
-  if (!rawPres.length) {
-    await record(env, `云端答题诊断：${account.name} 报告里没有课件 keys=${Object.keys(rd).slice(0, 10).join(',')} presentation=${Array.isArray(rd.presentation) ? 0 : typeof rd.presentation}`);
-    return 0;
-  }
-  let presIds = rawPres.map((x) => String((x && (x.presentationId || x.presentation_id)) || '')).filter(Boolean);
-  if (shownNonEmpty(presIds)) {
-    const shown = rawPres
-      .filter((x) => x && x.showPresentation === true)
-      .map((x) => String(x.presentationId || x.presentation_id || ''))
-      .filter(Boolean);
-    if (shown.length) presIds = shown;
-  }
+  const presList = await aaLessonPresentationList(env, host, cookie, bearer, account.name, cred.lessonId);
+  let presIds = presList.map((x) => x.id);
+  const shownIds = presList.filter((x) => x.show).map((x) => x.id);
+  if (shownIds.length) presIds = shownIds;
   if (!presIds.length) return 0;
 
   let submitted = 0;
@@ -1329,7 +1352,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v18-diag',
+        build: 'v19-report',
         fast,
         answer: {
           enabled: aCfg.enabled,
