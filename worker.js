@@ -1,13 +1,9 @@
 /**
  * 雨课堂云端签到 - Cloudflare Worker 版
  *
- * 两把钥匙（都在 Cloudflare 后台设置成 Secret）：
- *   YKT_TOKEN  访问口令：App 连服务用
- *   DATA_KEY   64 位十六进制：AES-256-GCM 加密存储的 cookie
- *
- * 这样即使 KV 内容或后台账号泄露，没有 DATA_KEY 也解不出 cookie。
- *
- * 另有 KV 绑定：YKT_KV
+ * 存数据：只需要 Durable Object 绑定 FAST_POLL（wrangler.toml 的 migration 会自动创建），不再需要 KV。
+ * 访问口令：首次打开 Worker 地址时在页面里设置（存 DO storage）；也可以用 Secret YKT_TOKEN 固定。
+ * cookie 加密：DATA_KEY 可选；不设则首次使用时自动生成 256 位密钥并存进 DO storage。
  */
 
 // 注意：正在上课的列表用 on-lesson（和 App 一致）。
@@ -42,10 +38,25 @@ function hexToBytes(hex) {
   return out;
 }
 
-async function dataKey(env) {
+async function dataKeyHex(env) {
   const raw = (env.DATA_KEY || '').trim();
-  if (!raw) return null;
-  const bytes = hexToBytes(raw);
+  if (raw) {
+    if (!hexToBytes(raw)) throw new Error('DATA_KEY 必须是 64 位十六进制字符');
+    return raw;
+  }
+  // 没有 Secret：自动生成一把，存进 DO storage，之后一直用这把
+  let hex = await stateStore(env).get('meta:data_key');
+  if (!hex || !hexToBytes(hex)) {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+    await stateStore(env).put('meta:data_key', hex);
+  }
+  return hex;
+}
+
+async function dataKey(env) {
+  const hex = await dataKeyHex(env);
+  const bytes = hexToBytes(hex);
   if (!bytes) throw new Error('DATA_KEY 必须是 64 位十六进制字符');
   return crypto.subtle.importKey('raw', bytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 }
@@ -81,6 +92,84 @@ function json(data, status = 200) {
     status,
     headers: { 'Content-Type': 'application/json; charset=utf-8' },
   });
+}
+
+// ---------------------------------------------------------------- 统一存储（DO storage）
+// 账号、设置、签到记录、答题配置、自动生成的加密密钥和访问口令都放 Durable Object 的 storage 里。
+// 根 fetch 里经 DO 的 /store 接口读写；DO 内部（alarm）直接用本地适配器（ACTIVE_STORE）。
+
+let ACTIVE_STORE = null;
+
+function ttlWrap(value, ttlSeconds) {
+  return '__YKT_TTL__' + JSON.stringify({ exp: Date.now() + Number(ttlSeconds) * 1000, v: String(value) });
+}
+
+function ttlUnwrap(raw) {
+  if (typeof raw === 'string' && raw.startsWith('__YKT_TTL__')) {
+    try {
+      const o = JSON.parse(raw.slice('__YKT_TTL__'.length));
+      if (o && o.exp && Date.now() > Number(o.exp)) return null;
+      return o.v ?? null;
+    } catch {
+      return null;
+    }
+  }
+  return raw;
+}
+
+function storageAdapter(st) {
+  return {
+    async get(key) {
+      const raw = await st.get(String(key));
+      return raw == null ? null : ttlUnwrap(raw);
+    },
+    async put(key, value, opts) {
+      if (opts && opts.expirationTtl) {
+        await st.put(String(key), ttlWrap(value, opts.expirationTtl));
+      } else {
+        await st.put(String(key), String(value));
+      }
+    },
+    async delete(key) {
+      await st.delete(String(key));
+    },
+  };
+}
+
+function stateStore(env) {
+  if (ACTIVE_STORE) return ACTIVE_STORE;
+  const stub = fastStub(env);
+  if (!stub) throw new Error('缺少 Durable Object 绑定 FAST_POLL');
+  return {
+    async get(key) {
+      const res = await stub.fetch('https://fast.kick/store', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: 'get', key: String(key) }),
+      });
+      const j = await res.json();
+      return j && j.value != null ? j.value : null;
+    },
+    async put(key, value, opts) {
+      await stub.fetch('https://fast.kick/store', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          op: 'put',
+          key: String(key),
+          value: String(value),
+          ttl: opts && opts.expirationTtl ? opts.expirationTtl : 0,
+        }),
+      });
+    },
+    async delete(key) {
+      await stub.fetch('https://fast.kick/store', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ op: 'delete', key: String(key) }),
+      });
+    },
+  };
 }
 
 // 和 App 端保持一致的客户端标识：缺了 xtbz / x-client 会被当成非 App 客户端，
@@ -134,7 +223,7 @@ function headers(cookie, domain, auth, uid) {
 
 /** 读出账号并把 cookie 解密；返回 [{name, cookie, enc}]。 */
 async function readAccounts(env) {
-  const raw = await env.YKT_KV.get('accounts');
+  const raw = await stateStore(env).get('accounts');
   if (!raw) return [];
   let stored;
   try {
@@ -177,11 +266,11 @@ async function writeAccounts(env, accounts) {
       stored.push({ name: acc.name, uid: acc.uid || '', domain, cookie: acc.cookie });
     }
   }
-  await env.YKT_KV.put('accounts', JSON.stringify(stored));
+  await stateStore(env).put('accounts', JSON.stringify(stored));
 }
 
 async function readSettings(env) {
-  const raw = await env.YKT_KV.get('settings');
+  const raw = await stateStore(env).get('settings');
   let value = {};
   try {
     value = raw ? JSON.parse(raw) : {};
@@ -214,7 +303,7 @@ async function readSettings(env) {
 }
 
 async function writeSettings(env, settings) {
-  await env.YKT_KV.put('settings', JSON.stringify(settings));
+  await stateStore(env).put('settings', JSON.stringify(settings));
 }
 
 function minutesOfDay(value) {
@@ -411,46 +500,6 @@ async function signAllWithQr(env, qrContent) {
 
 let RECORD_SINK = null; // DO alarm 内记录事件时直接写 DO storage，避免自己 fetch 自己
 
-async function recordKv(env, detail) {
-  const raw = await env.YKT_KV.get('events');
-  let events = [];
-  try {
-    events = raw ? JSON.parse(raw) : [];
-  } catch {
-    events = [];
-  }
-  const dup = events.find((e) => e && e.detail === detail);
-  if (dup) {
-    const age = Date.now() - Date.parse(dup.time || 0);
-    if (Number.isFinite(age) && age < 30 * 60 * 1000) return;
-  }
-  events.unshift({ time: new Date().toISOString(), detail });
-  await env.YKT_KV.put('events', JSON.stringify(events.slice(0, 20)));
-}
-
-async function recordManyKv(env, details) {
-  const list = (details || []).filter(Boolean);
-  if (!list.length) return;
-  const raw = await env.YKT_KV.get('events');
-  let events = [];
-  try {
-    events = raw ? JSON.parse(raw) : [];
-  } catch {
-    events = [];
-  }
-  let changed = false;
-  for (const detail of list) {
-    const dup = events.find((e) => e && e.detail === detail);
-    if (dup) {
-      const age = Date.now() - Date.parse(dup.time || 0);
-      if (Number.isFinite(age) && age < 30 * 60 * 1000) continue;
-    }
-    events.unshift({ time: new Date().toISOString(), detail });
-    changed = true;
-  }
-  if (changed) await env.YKT_KV.put('events', JSON.stringify(events.slice(0, 20)));
-}
-
 function fastStub(env) {
   if (!env || !env.FAST_POLL) return null;
   try {
@@ -467,7 +516,10 @@ async function record(env, detail) {
     } catch {}
   }
   const stub = fastStub(env);
-  if (!stub) return recordKv(env, detail);
+  if (!stub) {
+    console.log('[event]', detail);
+    return;
+  }
   try {
     await stub.fetch('https://fast.kick/event', {
       method: 'POST',
@@ -489,7 +541,10 @@ async function recordMany(env, details) {
     return;
   }
   const stub = fastStub(env);
-  if (!stub) return recordManyKv(env, list);
+  if (!stub) {
+    for (const d of list) console.log('[event]', d);
+    return;
+  }
   try {
     await stub.fetch('https://fast.kick/event', {
       method: 'POST',
@@ -658,7 +713,7 @@ async function doCheckin(account, lessonId, ticket) {
 }
 
 async function signedSet(env, name) {
-  const raw = await env.YKT_KV.get(`signed:${name}`);
+  const raw = await stateStore(env).get(`signed:${name}`);
   try {
     return new Set(raw ? JSON.parse(raw) : []);
   } catch {
@@ -667,7 +722,7 @@ async function signedSet(env, name) {
 }
 
 async function skippedSet(env, name) {
-  const raw = await env.YKT_KV.get(`skipped:${name}`);
+  const raw = await stateStore(env).get(`skipped:${name}`);
   try {
     return new Set(raw ? JSON.parse(raw) : []);
   } catch {
@@ -676,13 +731,13 @@ async function skippedSet(env, name) {
 }
 
 async function saveSkipped(env, name, set) {
-  await env.YKT_KV.put(`skipped:${name}`, JSON.stringify(Array.from(set).slice(-50)), {
+  await stateStore(env).put(`skipped:${name}`, JSON.stringify(Array.from(set).slice(-50)), {
     expirationTtl: 21600, // 6 小时后自动清空，避免课堂重开时被永久跳过
   });
 }
 
 async function saveSigned(env, name, set) {
-  await env.YKT_KV.put(`signed:${name}`, JSON.stringify(Array.from(set).slice(-50)));
+  await stateStore(env).put(`signed:${name}`, JSON.stringify(Array.from(set).slice(-50)));
 }
 
 async function pollAll(env, cachedCreds = null) {
@@ -774,9 +829,9 @@ async function pollAll(env, cachedCreds = null) {
         // 延时：先记下"第一次发现"的时间，等够 delaySeconds 再签
         if (settings.delaySeconds > 0) {
           const pendingKey = `pending:${account.name}:${lessonId}`;
-          const firstSeen = Number(await env.YKT_KV.get(pendingKey)) || 0;
+          const firstSeen = Number(await stateStore(env).get(pendingKey)) || 0;
           if (!firstSeen) {
-            await env.YKT_KV.put(pendingKey, String(nowMs), { expirationTtl: 7200 });
+            await stateStore(env).put(pendingKey, String(nowMs), { expirationTtl: 7200 });
             accountEvents.push(
               `${account.name} 发现课堂 ${lesson.courseName || lessonId}，${settings.delaySeconds} 秒后签到`,
             );
@@ -790,7 +845,7 @@ async function pollAll(env, cachedCreds = null) {
         console.log(`[poll] account=${account.name} lesson=${lessonId} host=${account.domain || '?'} 尝试签到`);
         const result = await doCheckin(account, lessonId);
         if (settings.delaySeconds > 0) {
-          await env.YKT_KV.delete(`pending:${account.name}:${lessonId}`);
+          await stateStore(env).delete(`pending:${account.name}:${lessonId}`);
         }
         if (result.code === 50070) {
           // 动态二维码签到：服务端拿不到码，重试没有意义
@@ -855,7 +910,7 @@ async function pollAll(env, cachedCreds = null) {
 
 // ---------------------------------------------------------------- 云端答题（实验）
 async function readAnswerConfig(env) {
-  const raw = await env.YKT_KV.get('answer_config');
+  const raw = await stateStore(env).get('answer_config');
   let v = {};
   try {
     v = raw ? JSON.parse(raw) : {};
@@ -1265,6 +1320,24 @@ export class FastPoll {
       await this.ensureAlarm();
       return new Response('ok');
     }
+    if (path === '/store') {
+      let body = {};
+      try {
+        body = await request.json();
+      } catch {}
+      const a = storageAdapter(this.state.storage);
+      const key = String(body.key || '');
+      if (body.op === 'put') {
+        await a.put(key, String(body.value ?? ''), body.ttl ? { expirationTtl: Number(body.ttl) } : null);
+        return new Response('ok');
+      }
+      if (body.op === 'delete') {
+        await a.delete(key);
+        return new Response('ok');
+      }
+      const value = await a.get(key);
+      return new Response(JSON.stringify({ value }), { headers: { 'Content-Type': 'application/json' } });
+    }
     if (path === '/event') {
       let body = {};
       try {
@@ -1572,6 +1645,12 @@ export class FastPoll {
 
   async alarm() {
     RECORD_SINK = (d) => this.recordEvent(d);
+    ACTIVE_STORE = storageAdapter(this.state.storage);
+    try {
+      await this.migrateFromKv();
+    } catch (e) {
+      console.log('migrateFromKv error', String(e));
+    }
     const t0 = Date.now();
     let result = null;
     let cachedCreds = null;
@@ -1658,6 +1737,40 @@ export class FastPoll {
     await this.state.storage.put('lastPoll', now);
     await this.state.storage.setAlarm(Date.now() + delay);
     RECORD_SINK = null;
+    ACTIVE_STORE = null;
+  }
+
+  // 老部署（还绑着 KV）第一次跑时，把 KV 里的账号/设置/答题配置/签到记录复制进 DO storage；只补缺不覆盖。
+  async migrateFromKv() {
+    const kv = this.env.YKT_KV;
+    if (!kv) return;
+    if (await this.state.storage.get('migrated_from_kv')) return;
+    const st = this.state.storage;
+    const copy = async (key, value) => {
+      if (value == null) return;
+      const cur = await st.get(key);
+      if (cur == null) await st.put(key, String(value));
+    };
+    for (const key of ['accounts', 'settings', 'answer_config']) {
+      try {
+        await copy(key, await kv.get(key));
+      } catch {}
+    }
+    try {
+      let cursor;
+      for (;;) {
+        const list = await kv.list({ cursor });
+        for (const k of list.keys || []) {
+          if (!/^(signed|skipped|pending):/.test(k.name)) continue;
+          try {
+            await copy(k.name, await kv.get(k.name));
+          } catch {}
+        }
+        if (list.list_complete) break;
+        cursor = list.cursor;
+      }
+    } catch {}
+    await st.put('migrated_from_kv', '1');
   }
 
   // WS 收到开题后尽快唤醒答题（不必等下一个几秒后的闹钟）。
@@ -1680,11 +1793,93 @@ async function kickFast(env) {
   }
 }
 
+function htmlPage(body, status = 200) {
+  return new Response(
+    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>雨课堂云端签到</title></head><body style="font-family:system-ui,-apple-system,sans-serif;max-width:560px;margin:40px auto;padding:0 16px;line-height:1.7;color:#222">${body}</body></html>`,
+    { status, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+  );
+}
+
+function escapeHtml(s) {
+  return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function readWorkerToken(env) {
+  const fixed = (env.YKT_TOKEN || '').trim();
+  if (fixed) return fixed;
+  try {
+    return String((await stateStore(env).get('meta:token')) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const token = request.headers.get('X-Token') || '';
-    if (!env.YKT_TOKEN || token !== env.YKT_TOKEN) {
+    const base = `${url.protocol}//${url.host}`;
+
+    // 首页：首次访问设置访问口令；设置过之后显示使用说明
+    if (url.pathname === '/' && request.method === 'GET') {
+      let configured = '';
+      try {
+        configured = await readWorkerToken(env);
+      } catch (e) {
+        return htmlPage(`<h2>还没就绪</h2><p>读取配置失败：${escapeHtml(String(e))}</p>`, 500);
+      }
+      if (configured) {
+        return htmlPage(
+          `<h2>雨课堂云端签到已就绪</h2>` +
+            `<p>服务器地址：<code>${escapeHtml(base)}</code></p>` +
+            `<p>在 App「我的 → 云端签到」里填上面的地址和访问口令，点「连接并自检」，然后上传凭据。</p>`,
+        );
+      }
+      return htmlPage(
+        `<h2>雨课堂云端签到 · 初始化</h2>` +
+          `<p>第一次使用，先给这个 Worker 设一个访问口令（App 连接用的“钥匙”，至少 6 位）。</p>` +
+          `<form method="post" action="/setup">` +
+          `<p><input name="token" minlength="6" required placeholder="访问口令" autocomplete="off" style="width:100%;padding:10px;font-size:16px;box-sizing:border-box" /></p>` +
+          `<p><button type="submit" style="padding:10px 18px;font-size:16px">设置口令</button></p>` +
+          `</form>`,
+      );
+    }
+    if (url.pathname === '/setup' && request.method === 'POST') {
+      let t = '';
+      try {
+        const text = await request.text();
+        try {
+          const j = JSON.parse(text);
+          t = String(j.token || '').trim();
+        } catch {
+          t = String(new URLSearchParams(text).get('token') || '').trim();
+        }
+      } catch {}
+      if (t.length < 6) {
+        return htmlPage('<h2>口令太短</h2><p>至少 6 位，请返回上一页重新设置。</p>', 400);
+      }
+      const cur = (env.YKT_TOKEN || '').trim() || String((await stateStore(env).get('meta:token')) || '').trim();
+      if (cur) {
+        return htmlPage('<h2>已经设置过了</h2><p>这个 Worker 已经有访问口令，不能重复设置。</p>', 400);
+      }
+      await stateStore(env).put('meta:token', t);
+      return htmlPage(
+        `<h2>口令已设置</h2>` +
+          `<p>服务器地址：<code>${escapeHtml(base)}</code></p>` +
+          `<p>现在打开 App「我的 → 云端签到」，填上面的地址和刚才设置的访问口令，点「连接并自检」。</p>`,
+      );
+    }
+
+    let configured = '';
+    try {
+      configured = await readWorkerToken(env);
+    } catch (e) {
+      return json({ ok: false, error: `读取配置失败：${String(e)}` }, 500);
+    }
+    if (!configured) {
+      return json({ ok: false, error: '未初始化：请先用浏览器打开 Worker 地址设置访问口令' }, 409);
+    }
+    if (token !== configured) {
       return json({ ok: false, error: '口令错误' }, 401);
     }
 
@@ -1713,7 +1908,7 @@ export default {
         running: settings.enabled,
         enabled: settings.enabled,
         mode: settings.mode,
-        build: 'v45-fast',
+        build: 'v46-dostore-all',
         fast,
         answer: {
           enabled: aCfg.enabled,
@@ -1725,7 +1920,7 @@ export default {
         tasks: settings.tasks,
         delaySeconds: settings.delaySeconds,
         window: settings.window,
-        encrypted: !!(env.DATA_KEY || '').trim(),
+        encrypted: true,
         accounts: accounts.map((a) => ({
           name: a.name,
           domain: a.domain || DEFAULT_DOMAIN,
@@ -1781,7 +1976,7 @@ export default {
           });
         }
       }
-      return json({ ok: items.every((i) => i.ok), items, encrypted: !!(env.DATA_KEY || '').trim() });
+      return json({ ok: items.every((i) => i.ok), items, encrypted: true });
     }
 
     if (url.pathname === '/api/register' && request.method === 'POST') {
@@ -1888,8 +2083,6 @@ export default {
         try {
           await stub.fetch('https://fast.kick/events/clear', { method: 'POST' });
         } catch {}
-      } else {
-        await env.YKT_KV.put('events', '[]');
       }
       return json({ ok: true });
     }
@@ -1959,7 +2152,7 @@ export default {
           apiKey: body.apiKey !== undefined ? String(body.apiKey || '').trim() : cur.apiKey,
           prefetch: body.prefetch !== undefined ? body.prefetch !== false : cur.prefetch,
         };
-        await env.YKT_KV.put('answer_config', JSON.stringify(next));
+        await stateStore(env).put('answer_config', JSON.stringify(next));
         await record(env, `云端答题配置已更新：${next.enabled ? '已开启' : '已关闭'}`);
         return json({ ok: true });
       }
@@ -1969,14 +2162,6 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      (async () => {
-        if (env.FAST_POLL) {
-          await kickFast(env);
-          return;
-        }
-        await pollAll(env);
-      })(),
-    );
+    ctx.waitUntil(kickFast(env));
   },
 };
