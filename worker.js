@@ -1845,6 +1845,7 @@ export default {
       );
     }
     if (url.pathname === '/setup' && request.method === 'POST') {
+      const wantsJson = String(request.headers.get('content-type') || '').includes('application/json');
       let t = '';
       try {
         const text = await request.text();
@@ -1856,13 +1857,16 @@ export default {
         }
       } catch {}
       if (t.length < 6) {
+        if (wantsJson) return json({ ok: false, error: '口令至少 6 位' }, 400);
         return htmlPage('<h2>口令太短</h2><p>至少 6 位，请返回上一页重新设置。</p>', 400);
       }
       const cur = (env.YKT_TOKEN || '').trim() || String((await stateStore(env).get('meta:token')) || '').trim();
       if (cur) {
+        if (wantsJson) return json({ ok: false, error: '已经设置过了，请直接填口令' }, 400);
         return htmlPage('<h2>已经设置过了</h2><p>这个 Worker 已经有访问口令，不能重复设置。</p>', 400);
       }
       await stateStore(env).put('meta:token', t);
+      if (wantsJson) return json({ ok: true, base });
       return htmlPage(
         `<h2>口令已设置</h2>` +
           `<p>服务器地址：<code>${escapeHtml(base)}</code></p>` +
