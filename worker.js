@@ -1145,13 +1145,13 @@ async function aaLessonPresentationList(env, host, cookie, bearer, accountName, 
         raw = idd.presentationIds;
       }
       if (raw && raw.length) {
-        await record(env, `云端答题诊断：${accountName} 课堂报告不可用（HTTP ${detail.status}），改用 lesson-info 取得 ${raw.length} 个课件`);
+        console.log(`[答题诊断] ${accountName} 课堂报告不可用（HTTP ${detail.status}），改用 lesson-info 取得 ${raw.length} 个课件`);
       }
     }
     if (!raw || !raw.length) {
       const keys = idd ? Object.keys(idd).slice(0, 10).join(',') : 'null';
       const bodyHead = JSON.stringify(info.j || {}).slice(0, 120);
-      await record(env, `云端答题诊断：${accountName} lesson-info HTTP ${info.status} code=${info.j.code ?? ''} ${info.j.msg || ''} keys=${keys} body=${bodyHead}`);
+      console.log(`[答题诊断] ${accountName} lesson-info HTTP ${info.status} code=${info.j.code ?? ''} ${info.j.msg || ''} keys=${keys} body=${bodyHead}`);
     }
   }
   if (!raw || !raw.length) return [];
@@ -1198,7 +1198,7 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOp
       );
       absorbAccountCookies(account, pr);
       if (!pr.ok) {
-        await record(env, `云端答题诊断：${account.name} 取课件 HTTP ${pr.status}`);
+        console.log(`[答题诊断] ${account.name} 取课件 HTTP ${pr.status}`);
         continue;
       }
     } catch {
@@ -1211,14 +1211,14 @@ async function answerPresentations(env, cfg, cred, account, tried, presIds, wsOp
       continue;
     }
     if (pj.code !== 0 && pj.code != null) {
-      await record(env, `云端答题诊断：${account.name} 取课件 code=${pj.code} ${pj.msg || ''}`);
+      console.log(`[答题诊断] ${account.name} 取课件 code=${pj.code} ${pj.msg || ''}`);
       continue;
     }
     const pd = (pj.data && pj.data.data) || pj.data || {};
     const slides = pd.slides || [];
     if (stats && slides.some((s) => s && s.problem && s.problem.problemId)) stats.hasProblem = true;
     if (!slides.length) {
-      await record(env, `云端答题诊断：${account.name} 课件页数为 0 dataKeys=${Object.keys(pd).slice(0, 10).join(',')}`);
+      console.log(`[答题诊断] ${account.name} 课件页数为 0 dataKeys=${Object.keys(pd).slice(0, 10).join(',')}`);
     }
     for (const s of slides) {
       const p = s && s.problem;
@@ -1440,10 +1440,10 @@ export class FastPoll {
       if (s && s.key && s.bearer) map.set(s.key, s);
     }
     const active = new Set((result && result.activeKeys) || []);
-    if (active.size) {
-      for (const k of Array.from(map.keys())) {
-        if (!active.has(k)) map.delete(k);
-      }
+    // 一律清掉这轮不在上着的课的凭证：下课/换课后不再拿旧 lessonId 去调答题接口
+    // （否则答题轮询会一直试旧课堂，产生成片的“答题诊断”记录）。
+    for (const k of Array.from(map.keys())) {
+      if (!active.has(k)) map.delete(k);
     }
     const next = JSON.stringify(Array.from(map.values()));
     if (next !== (raw || '[]')) await this.state.storage.put('answerCreds', next);
