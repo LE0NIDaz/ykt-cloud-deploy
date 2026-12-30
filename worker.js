@@ -342,8 +342,10 @@ function taskMatches(task, nowUtcMs, tzOffset = 8) {
 /** 当前命中的任务；没配时间表时返回 null（表示全天都签）。 */
 function activeTask(settings, nowMs) {
   if (!settings.tasks || !settings.tasks.length) return null;
-  for (const task of settings.tasks) {
-    if (task.enabled === false) continue;
+  // 只算启用的任务；如果全部被关掉了，等同于没有时间表（全天检查）。
+  const enabled = settings.tasks.filter((t) => t && t.enabled !== false);
+  if (!enabled.length) return null;
+  for (const task of enabled) {
     const hit = taskMatches(task, nowMs, settings.window?.tzOffset ?? 8);
     if (hit) return hit;
   }
